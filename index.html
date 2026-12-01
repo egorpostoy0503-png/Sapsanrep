@@ -1,0 +1,1824 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Сапсан — перон</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#aab0b6;touch-action:none;font-family:system-ui,sans-serif}
+canvas{display:block;width:100%;height:100%}
+.box{position:fixed;z-index:60;color:#fff;background:rgba(0,0,0,.6);border-radius:10px;padding:8px 12px;font-size:13px;line-height:1.4;pointer-events:none}
+#hud{left:calc(10px + env(safe-area-inset-left,0px));top:calc(10px + env(safe-area-inset-top,0px))}
+#hint{left:50%;top:18%;transform:translateX(-50%);text-align:center;max-width:86vw}
+#msg{left:50%;top:50%;transform:translate(-50%,-50%);font-size:16px}
+#dead{position:fixed;inset:0;z-index:70;display:none;align-items:center;justify-content:center;background:rgba(120,0,0,.55);color:#fff;font:700 22px system-ui,sans-serif;text-align:center;pointer-events:none}
+#toast{left:50%;top:28%;transform:translateX(-50%);z-index:75;display:none;font-size:18px;font-weight:700;text-align:center;line-height:1.6;background:rgba(20,40,15,.82);border:2px solid #ffd43b;padding:12px 18px;max-width:86vw}
+</style>
+<script type="importmap">
+{"imports":{
+"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="hud" class="box">…</div>
+<div id="hint" class="box"></div>
+<div id="msg" class="box">Завантаження поїзда… 0%</div>
+<div id="dead"></div>
+<div id="toast" class="box"></div>
+<div class="box" style="left:50%;bottom:4px;transform:translateX(-50%);font-size:10px;opacity:.75;white-space:nowrap">Model: "High-speed train" by Andrew (sketchfab.com/omg1024), CC-BY-4.0</div>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+
+const TRAIN = (() => {
+// train.js — поїзд «Сапсан» (ES-модуль, three.js r150+)
+// 1 ігрова одиниця = 1 метр (змінюється через unitsPerMeter).
+// Модель їде вздовж осі Z по головній колії (X = 0, Y = 0 — верх рейки).
+
+const CFG = {
+  modelUrl: 'train.glb',        // перейменуй high-speed_train.glb -> train.glb
+  pantographUrl: 'pantograph.glb', // детальний токоприймач (поруч з index.html); '' — без нього
+  pantographHeight: 2.3,        // висота піднятого токоприймача над дахом, м (= відстань до проводу)
+  x: 0, y: 0, startZ: 0,        // положення колії та початкового вокзалу
+  direction: 1,                 // +1 їде в бік +Z, -1 — в бік -Z
+  unitsPerMeter: 1,
+  maxKmh: 250,
+  accel: 2.4, brake: 2.2,       // м/с² (розгін/гальмування)
+  stopSpacing: 2500,            // метрів між станціями
+  startDwell: 10, stopDwell: 12,// секунд стоянки
+  platformSide: -1,             // -1: платформа з боку -X, +1: з боку +X
+  platformOffset: 5.5,          // відстань від осі колії до центру платформи
+  textureSize: 2048,            // максимальний розмір перефарбованих текстур
+  whitenBody: true,             // трохи вибілити сірий кузов до «сапсанівського» білого
+  noseLen: 5.5,                 // довжина червоної носової частини кабіни, м
+  blue: 0x003399, red: 0xc8102e,
+  camera: null,                 // THREE.Camera — для гучності гудка залежно від відстані
+  onProgress: null, onArrive: null, onDepart: null, onHorn: null,
+};
+
+let cfg = { ...CFG }, group = null, ready = false, trainLength = 50, actx = null;
+let pantoObj = null, pantoBase = 1, pantoUp = true;          // пантограф піднято = є живлення; опущено — поїзд не їде
+
+/** Живий стан для HUD: швидкість у км/год, фаза, відстань до наступної зупинки. */
+const trainState = {
+  loaded: false, phase: 'loading',       // 'loading' | 'dwell' | 'run'
+  pantographUp: true,                    // false — токоприймач опущено, поїзд знеструмлено
+  speedKmh: 0, speedMs: 0,
+  position: new THREE.Vector3(),
+  currentStop: 0, nextStop: 1, distToNextStop: 0, dwellLeft: 0, holdLeft: 0,
+};
+
+/** Габарити для player.js: bindTrain(getTrain(), trainInfo). roofY — верх кузова (без токоприймача). */
+const trainInfo = { halfX: 1.55, halfZ: 25, roofY: 5.2 };
+
+/** Точки зачепу: Object3D-якорі, прив’язані до поїзда (рухаються разом з ним). */
+const hitchPoints = { nose: null, tail: null, doorHandrails: [], gangways: [], roof: [] };
+
+const S = { i: 0, s: 0, v: 0, a: 0, timer: 0, phase: 'dwell', horned: false, hold: 0 };
+
+/* ------------------------------ Публічне API ------------------------------ */
+
+function getTrain() { return group; }
+function getTrainLength() { return trainLength; }
+
+/** Станція №i: координати зупинки (центр поїзда) та центр платформи. */
+function getStop(i) {
+  const u = cfg.unitsPerMeter;
+  return {
+    index: i, name: `Станція ${i + 1}`,
+    x: cfg.x, y: cfg.y,
+    z: cfg.startZ + cfg.direction * i * cfg.stopSpacing * u,
+    platformX: cfg.x + cfg.platformSide * cfg.platformOffset * u,
+    platformLength: (trainLength + 30) * u,
+    dwell: i === 0 ? cfg.startDwell : cfg.stopDwell,
+  };
+}
+
+/** Найближчі зупинки (включно з поточною, якщо поїзд на ній стоїть). */
+function getUpcomingStops(count = 4) {
+  const from = S.phase === 'dwell' ? S.i : S.i + 1;
+  return Array.from({ length: count }, (_, k) => getStop(from + k));
+}
+
+/** Світові координати точок зачепу (нові Vector3). */
+function getHitchPointsWorld() {
+  const w = (o) => o.getWorldPosition(new THREE.Vector3());
+  group?.updateMatrixWorld(true);
+  return {
+    nose: hitchPoints.nose && w(hitchPoints.nose),
+    tail: hitchPoints.tail && w(hitchPoints.tail),
+    doorHandrails: hitchPoints.doorHandrails.map(w),
+    gangways: hitchPoints.gangways.map(w),
+    roof: hitchPoints.roof.map(w),
+  };
+}
+
+/** Завантажує й готує поїзд. Повертає Promise<THREE.Group>. */
+function initTrain(scene, options = {}) {
+  cfg = { ...CFG, ...options };
+  return new Promise((resolve, reject) => {
+    new GLTFLoader().load(cfg.modelUrl, (gltf) => {
+      try {
+        group = buildTrain(gltf.scene);
+        scene.add(group);
+        ready = true;
+        trainState.loaded = true;
+        S.i = 0; S.s = 0; S.v = 0; S.a = 0; S.phase = 'dwell'; S.timer = cfg.startDwell; S.horned = false;
+        placeTrain();
+        resolve(group);
+      } catch (e) { reject(e); }
+    }, (e) => { if (cfg.onProgress && e.total) cfg.onProgress(e.loaded / e.total); }, reject);
+  });
+}
+
+/** Підняти / опустити пантограф. Опущений — поїзд знеструмлено: не відправляється, а на ходу гальмує до зупинки. */
+function setPantograph(up) {
+  pantoUp = !!up; trainState.pantographUp = pantoUp;
+  if (pantoUp && S.phase === 'dwell' && S.timer < 3) { S.timer = 3; S.horned = false; }   // після подачі напруги — коротка пауза перед відправленням
+}
+function togglePantograph() { setPantograph(!pantoUp); }
+function getPantograph() { return pantoObj; }
+
+/** Відновлення поїзда: повертає його на першу станцію (стоянка, двері) — викликається після смерті гравця. */
+function resetTrain() {
+  if (!ready) return;
+  S.hold = 0;
+  S.i = 0; S.s = 0; S.v = 0; S.a = 0; S.phase = 'dwell'; S.timer = cfg.startDwell; S.horned = false;
+  pantoUp = true; trainState.pantographUp = true;
+  placeTrain();
+}
+
+/** ТБ зупиняють поїзд: аварійне гальмування, далі стоїть sec секунд (на ходу відлік іде після повної зупинки). */
+function holdTrain(sec) {
+  if (!ready) return;
+  S.hold = sec; trainState.holdLeft = sec;
+}
+
+/** Викликай щокадру: updateTrain(clock.getDelta()). */
+function updateTrain(delta) {
+  if (!ready) return;
+  const dt = Math.min(delta, 0.1), u = cfg.unitsPerMeter;
+  if (pantoObj) pantoObj.scale.y += (pantoBase * (pantoUp ? 1 : 0.14) - pantoObj.scale.y) * (1 - Math.exp(-dt * 3));   // складається / розкладається
+  const vmax = cfg.maxKmh / 3.6 * u, A = cfg.accel * u, Bk = cfg.brake * u, D = cfg.stopSpacing * u;
+
+  if (S.phase === 'dwell') {
+    S.timer -= dt;
+    if (S.hold > 0) { S.hold -= dt; S.timer = Math.max(S.timer, 0.05); }   // ТБ тримають поїзд
+    if (!S.horned && S.timer <= 2.2 && pantoUp && S.hold <= 0) { S.horned = true; honk(); }
+    if (S.timer <= 0 && pantoUp) { S.phase = 'run'; cfg.onDepart?.(getStop(S.i)); }   // без живлення не відправляється
+  } else {
+    const target = (S.i + 1) * D, dist = target - S.s;
+    // цільова швидкість: не вище максимальної й така, щоб загальмувати рівно на зупинці
+    let vT = dist > 0 ? Math.min(vmax, Math.sqrt(2 * Bk * 0.85 * dist)) : 0;
+    if (dist > 0.5) vT = Math.max(vT, 2 * u);
+    if (!pantoUp) vT = 0;                                  // пантограф опущено — гальмуємо й стоїмо
+    const held = S.hold > 0;
+    if (held) { vT = 0; if (S.v < 0.3 * u) S.hold -= dt; }                 // ТБ: аварійне гальмування й стоянка
+    const want = THREE.MathUtils.clamp((vT - S.v) * 1.2, held ? -Bk * 6 : -Bk, A);
+    S.a += (want - S.a) * (1 - Math.exp(-dt * 2.5));       // згладжуємо ривки
+    S.v = Math.max(0, S.v + S.a * dt);
+    S.s += S.v * dt;
+    if (S.s >= target || (target - S.s < 0.4 && S.v < 5 * u)) {
+      S.s = target; S.v = 0; S.a = 0; S.i++;
+      S.phase = 'dwell'; S.timer = cfg.stopDwell; S.horned = false;
+      cfg.onArrive?.(getStop(S.i));
+    }
+  }
+  placeTrain();
+}
+
+/* ------------------------------ Рух і стан ------------------------------ */
+
+function placeTrain() {
+  const u = cfg.unitsPerMeter, d = cfg.direction;
+  group.position.set(cfg.x, cfg.y, cfg.startZ + d * S.s);
+  const ms = S.v / u;
+  Object.assign(trainState, {
+    phase: S.phase, speedMs: ms, speedKmh: ms * 3.6,
+    currentStop: S.i, nextStop: S.i + 1,
+    distToNextStop: Math.max(0, ((S.i + 1) * cfg.stopSpacing * u - S.s) / u),
+    dwellLeft: S.phase === 'dwell' ? Math.max(0, S.timer) : 0,
+    holdLeft: Math.max(0, S.hold),
+  });
+  trainState.position.copy(group.position);
+}
+
+function honk() {
+  if (cfg.isMuted?.()) return;
+  cfg.onHorn?.();
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    let vol = 1;
+    if (cfg.camera && group) vol = THREE.MathUtils.clamp(150 / (cfg.camera.position.distanceTo(group.position) + 1), 0.12, 1);
+    const t = actx.currentTime, out = actx.createGain(), lp = actx.createBiquadFilter();
+    lp.type = 'lowpass'; lp.frequency.value = 1400;
+    out.gain.setValueAtTime(0, t);
+    out.gain.linearRampToValueAtTime(0.35 * vol, t + 0.06);
+    out.gain.setValueAtTime(0.35 * vol, t + 1.5);
+    out.gain.linearRampToValueAtTime(0, t + 1.9);
+    out.connect(lp).connect(actx.destination);
+    [311, 392].forEach((f) => {                              // двотональний гудок
+      const o = actx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f;
+      o.connect(out); o.start(t); o.stop(t + 2);
+    });
+  } catch (e) { /* аудіо недоступне до першої взаємодії користувача */ }
+}
+
+/* ------------------------------ Побудова моделі ------------------------------ */
+
+function buildTrain(model) {
+  const box = new THREE.Box3(), tmp = new THREE.Box3(), size = new THREE.Vector3();
+  model.updateMatrixWorld(true);
+  const meshes = []; model.traverse((o) => { if (o.isMesh) meshes.push(o); });
+
+  // 1) прибираємо «декорації» з моделі: землю, насип і колію (Plane_*) та інші гігантські меші
+  meshes.forEach((m) => {
+    tmp.setFromObject(m); tmp.getSize(size);
+    if (/^Plane/i.test(m.parent?.name || '') || size.x > 12 || size.z > 150) m.removeFromParent();
+  });
+  // 2) межі кузова (без довгих допоміжних мешів фар) і відсікання «літаючих» деталей поза ним
+  const body = () => {
+    box.makeEmpty();
+    model.traverse((o) => {
+      if (!o.isMesh || /front_?lights/i.test(o.parent?.name || '')) return;
+      box.union(tmp.setFromObject(o));
+    });
+    return box;
+  };
+  body();
+  const lim = box.clone();
+  model.traverse((o) => {
+    if (!o.isMesh) return;
+    tmp.setFromObject(o);
+    if (tmp.min.z < lim.min.z - 3 || tmp.max.z > lim.max.z + 3) o.visible = false;
+  });
+  model.updateMatrixWorld(true);
+
+  let roofTop = lim.min.y;                                   // верх кузова без токоприймачів/вентиляції
+  model.traverse((o) => { if (o.isMesh && o.visible && /^(main|train)/i.test(o.parent?.name || '')) roofTop = Math.max(roofTop, tmp.setFromObject(o).max.y); });
+  // 3) перефарбування текстур і носа кабіни (у координатах моделі, до центрування)
+  repaintTextures(model);
+  paintNose(model, lim);
+
+  // 4) центруємо: низ коліс на Y = 0, середина по довжині в початку координат
+  const cx = (lim.min.x + lim.max.x) / 2, cz = (lim.min.z + lim.max.z) / 2;
+  const g = new THREE.Group(); g.name = 'Sapsan';
+  model.position.set(-cx, -lim.min.y, -cz);
+  g.add(model);
+  model.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  trainLength = lim.max.z - lim.min.z;
+  const half = { x: (lim.max.x - lim.min.x) / 2, z: trainLength / 2, h: lim.max.y - lim.min.y, roof: roofTop - lim.min.y };
+  Object.assign(trainInfo, { halfX: half.x, halfZ: half.z, roofY: half.roof });
+
+  addNameplates(g, half);
+  g.updateMatrixWorld(true);
+  addHitchPoints(g, model, half);
+  addPantograph(g, model, half);
+
+  g.scale.setScalar(cfg.unitsPerMeter);
+  if (cfg.direction < 0) g.rotation.y = Math.PI;
+  return g;
+}
+
+/* ------------------------------ Перефарбування ------------------------------ */
+
+function repaintTextures(root) {
+  const cache = new Map();
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => {
+      if (!m || !m.map) return;
+      if (!cache.has(m.map)) cache.set(m.map, recolor(m.map));
+      m.map = cache.get(m.map); m.needsUpdate = true;
+    });
+  });
+  cache.forEach((_, old) => { old.dispose(); old.image?.close?.(); });
+}
+
+function recolor(src) {
+  const img = src.image, W = img.width, H = img.height;
+  const k = Math.min(1, cfg.textureSize / Math.max(W, H));
+  const w = Math.round(W * k), h = Math.round(H * k);
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(img, 0, 0, w, h);
+  const id = g.getImageData(0, 0, w, h), p = id.data;
+  const B = new THREE.Color(cfg.blue).multiplyScalar(255);
+  for (let i = 0; i < p.length; i += 4) {
+    const r = p[i], gr = p[i + 1], b = p[i + 2];
+    if (r > 85 && r > gr * 1.7 && r > b * 1.7) {              // червоний -> темно-синій (#003399), зберігаючи тіні
+      const s = Math.min(1.15, Math.max(0.3, r / 190));
+      p[i] = B.r * s; p[i + 1] = B.g * s; p[i + 2] = B.b * s;
+    } else if (cfg.whitenBody) {                               // світло-сірий кузов -> білішій
+      const l = (r + gr + b) / 3;
+      if (Math.max(r, gr, b) - Math.min(r, gr, b) < 24 && l > 120 && l < 215) {
+        p[i] = Math.min(255, r * 1.16 + 6); p[i + 1] = Math.min(255, gr * 1.16 + 6); p[i + 2] = Math.min(255, b * 1.16 + 8);
+      }
+    }
+  }
+  g.putImageData(id, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.flipY = src.flipY; t.wrapS = src.wrapS; t.wrapT = src.wrapT;
+  t.anisotropy = 8; t.channel = src.channel;
+  if ('colorSpace' in t) t.colorSpace = src.colorSpace; else t.encoding = src.encoding;
+  return t;
+}
+
+/** Носова частина кабіни: трикутники «outside»-мешів біля торців -> червоний (бампер — синій). */
+function paintNose(root, lim) {
+  const red = new THREE.MeshStandardMaterial({ color: cfg.red, metalness: 0.25, roughness: 0.32 });
+  const blue = new THREE.MeshStandardMaterial({ color: cfg.blue, metalness: 0.35, roughness: 0.4 });
+  const yLow = lim.min.y + 1.0, yHigh = lim.max.y - 1.3, L = cfg.noseLen;
+  const jobs = []; root.traverse((o) => { if (o.isMesh && o.visible && /outside/i.test(o.material?.name || '')) jobs.push(o); });
+  const v = new THREE.Vector3();
+  jobs.forEach((mesh) => {
+    const geo = mesh.geometry, pos = geo.attributes.position, ix = geo.index ? geo.index.array : null;
+    const n = ix ? ix.length : pos.count, keep = [], rd = [], bl = [];
+    for (let t = 0; t < n; t += 3) {
+      const tri = ix ? [ix[t], ix[t + 1], ix[t + 2]] : [t, t + 1, t + 2];
+      let y = 0, z = 0;
+      tri.forEach((k) => { v.fromBufferAttribute(pos, k).applyMatrix4(mesh.matrixWorld); y += v.y; z += v.z; });
+      y /= 3; z /= 3;
+      if ((z > lim.max.z - L || z < lim.min.z + L) && y < yHigh) (y < yLow ? bl : rd).push(...tri);
+      else keep.push(...tri);
+    }
+    if (!rd.length && !bl.length) return;
+    const withIndex = (arr) => {
+      const g2 = new THREE.BufferGeometry();
+      for (const name in geo.attributes) g2.setAttribute(name, geo.attributes[name]);
+      g2.setIndex(arr); return g2;
+    };
+    mesh.geometry = withIndex(keep);
+    [[rd, red], [bl, blue]].forEach(([arr, mat]) => {
+      if (!arr.length) return;
+      const m = new THREE.Mesh(withIndex(arr), mat);
+      m.position.copy(mesh.position); m.quaternion.copy(mesh.quaternion); m.scale.copy(mesh.scale);
+      mesh.parent.add(m);
+    });
+  });
+}
+
+/** Таблички «САПСАН» з червоним крилом на обох бортах кожного вагона. */
+function addNameplates(g, half) {
+  const c = document.createElement('canvas'); c.width = 1024; c.height = 256;
+  const x = c.getContext('2d');
+  x.fillStyle = 'rgba(255,255,255,0.94)'; x.beginPath(); x.roundRect(6, 6, 1012, 244, 36); x.fill();
+  x.lineWidth = 8; x.strokeStyle = '#003399'; x.stroke();
+  x.fillStyle = '#d6182b';
+  const blade = (bx, by, bw, bh) => { x.beginPath(); x.moveTo(bx, by + bh); x.lineTo(bx + bw * 0.35, by); x.lineTo(bx + bw, by); x.lineTo(bx + bw * 0.55, by + bh); x.closePath(); x.fill(); };
+  blade(46, 168, 150, 30); blade(66, 130, 160, 28); blade(92, 92, 165, 26); blade(126, 56, 170, 24);
+  x.font = 'italic 900 150px "Arial Black", Arial, sans-serif'; x.textAlign = 'left'; x.textBaseline = 'middle';
+  x.fillText('САПСАН', 300, 136);
+  const tex = new THREE.CanvasTexture(c); tex.anisotropy = 8;
+  if ('colorSpace' in tex) tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, polygonOffset: true, polygonOffsetFactor: -2, depthWrite: false });
+  const geo = new THREE.PlaneGeometry(3.4, 0.85);
+  [-half.z + 12.5, half.z - 12.5].forEach((z) => [1, -1].forEach((side) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(side * (half.x + 0.02), 1.15, z);        // під вікнами, на білій смузі
+    m.rotation.y = side * Math.PI / 2; m.renderOrder = 2; m.name = 'nameplate';
+    g.add(m);
+  }));
+}
+
+/** Замінює вбудований токоприймач моделі на детальний pantograph.glb (завантажується окремо, помилка не критична). */
+function addPantograph(g, model, half) {
+  if (!cfg.pantographUrl) return;
+  const box = new THREE.Box3(), ctr = new THREE.Vector3();
+  let zp = -half.z * 0.3;
+  model.traverse((o) => {
+    if (o.isMesh || !/^pant/i.test(o.name || '')) return;
+    box.setFromObject(o); if (!box.isEmpty()) { box.getCenter(ctr); zp = ctr.z; }
+    o.visible = false;                                      // старий токоприймач ховаємо
+  });
+  new GLTFLoader().load(cfg.pantographUrl, (gltf) => {
+    const p = gltf.scene, b = new THREE.Box3().setFromObject(p), h = (b.max.y - b.min.y) || 1;
+    p.scale.setScalar(cfg.pantographHeight / h);
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.4, roughness: 0.55, side: THREE.DoubleSide });
+    p.traverse((o) => { if (o.isMesh) { o.material = mat; o.castShadow = true; } });
+    p.name = 'pantograph'; p.position.set(0, half.roof, zp);
+    pantoBase = p.scale.x; p.scale.y = pantoBase * (pantoUp ? 1 : 0.14); pantoObj = p;
+    g.add(p);
+  }, undefined, (e) => console.warn('pantograph.glb не завантажився', e));
+}
+
+/* ------------------------------ Точки зачепу ------------------------------ */
+
+function addHitchPoints(g, model, half) {
+  const box = new THREE.Box3(), size = new THREE.Vector3(), ctr = new THREE.Vector3();
+  const anchor = (name, x, y, z, list) => {
+    const o = new THREE.Object3D(); o.name = name; o.position.set(x, y, z); g.add(o);
+    if (list) list.push(o); return o;
+  };
+  const nodes = (re) => { const a = []; model.traverse((o) => { if (!o.isMesh && re.test(o.name || '')) a.push(o); }); return a; };
+
+  hitchPoints.doorHandrails.length = hitchPoints.gangways.length = hitchPoints.roof.length = 0;
+  hitchPoints.nose = anchor('hitch_nose', 0, 1.4, half.z);                // ніс кабіни
+  hitchPoints.tail = anchor('hitch_tail', 0, 1.4, -half.z);
+
+  // поручні біля зовнішніх дверей: по два з кожного боку від центру дверей
+  nodes(/^doors?\d/i).forEach((n) => {
+    box.setFromObject(n); box.getSize(size);
+    if (size.x < 2.5) return;                                              // лише двері на весь борт
+    box.getCenter(ctr);
+    [1, -1].forEach((side) => [-0.5, 0.5].forEach((dz) =>
+      anchor('hitch_handrail', side * (half.x - 0.15), 1.1 + 0.95, ctr.z + dz, hitchPoints.doorHandrails)));
+  });
+  // міжвагонні переходи
+  const seen = new Set();
+  nodes(/^(bridge|connector)/i).forEach((n) => {
+    box.setFromObject(n); box.getCenter(ctr);
+    const key = Math.round(ctr.z / 2); if (seen.has(key)) return; seen.add(key);
+    anchor('hitch_gangway', 0, ctr.y, ctr.z, hitchPoints.gangways);
+  });
+  // дах: рівномірно по довжині + токоприймачі
+  [0.15, 0.35, 0.5, 0.65, 0.85].forEach((f) => anchor('hitch_roof', 0, half.roof, -half.z + f * half.z * 2, hitchPoints.roof));
+  nodes(/^pant/i).forEach((n) => {
+    box.setFromObject(n); box.getCenter(ctr);
+    anchor('hitch_pantograph', ctr.x, box.max.y, ctr.z, hitchPoints.roof);
+  });
+}
+
+return { honk, initTrain, updateTrain, resetTrain, holdTrain, setPantograph, togglePantograph, getPantograph, getTrain, getTrainLength, getStop, getUpcomingStops, getHitchPointsWorld, trainState, trainInfo, hitchPoints, CFG };
+})();
+
+const PLAYER_MOD = (() => {
+// player.js — вільне пересування людини від першої особи (ES-модуль, three.js r150+)
+// 1 ігрова одиниця = 1 метр. Y = 0 — земля. Без механіки зачепу.
+
+const PLAYER = {
+  eyeHeight: 1.7,        // висота очей, м
+  height: 1.8,           // повна висота персонажа, м
+  radius: 0.35,          // радіус «циліндра» колізій, м
+  walkSpeed: 3.6,        // м/с
+  runMultiplier: 1.7,    // біг = ходьба × 1.7
+  jumpHeight: 1.2,       // м
+  gravity: 22,           // м/с² (більше = різкіший стрибок)
+  stepHeight: 0.5,       // автоматично піднімається на сходинки/бордюри до цієї висоти
+  accelGround: 45, accelAir: 9,
+  mouseSens: 0.0022, touchLookSens: 0.0048,
+  joystickRadius: 64,    // px
+  groundY: 0,
+  spawn: { x: 0, y: 0, z: 0 }, yaw: 0,
+};
+
+/** Живий стан гравця (для HUD, інших модулів). position — позиція ніг. */
+const playerState = {
+  position: new THREE.Vector3(), velocity: new THREE.Vector3(),
+  onGround: true, running: false, speed: 0, yaw: 0, pitch: 0,
+  isTouch: false, locked: false,
+};
+
+const P = playerState;
+let cfg = { ...PLAYER }, cam = null, el = null, ready = false, camY = 0;
+let jumpQueued = false, jumpBuf = 0, coyote = 0;
+let prone = false, windPush = false;                     // лежачи: нижчий, повільніший; на даху поїзда, що їде, вітер валить на землю
+const hNow = () => (prone ? 0.5 : cfg.height), eyeNow = () => (hitch.on ? hitch.eye : prone ? 0.45 : cfg.eyeHeight);
+function toggleProne() {
+  if (!ready || P.dead || handMode || rope.ride) return;
+  if (hitch.on) { hitchPoseToggle(); return; }              // на носі — лягти на спину, на гармошці — сісти
+  if (prone && windPush) return;                         // під вітром підвестись не можна
+  prone = !prone; P.prone = prone;
+}
+const keys = new Set(), colliders = [], offs = [];
+const joy = { id: null, cx: 0, cy: 0, dx: 0, dy: 0, mag: 0, run: false };
+const look = { id: null, x: 0, y: 0 };
+let ui = null;
+
+/* ------------------------------ Публічне API ------------------------------ */
+
+/**
+ * @param scene   THREE.Scene (скануються об’єкти з userData.collider = true)
+ * @param camera  THREE.PerspectiveCamera — стає «очима» гравця
+ * @param options { domElement, spawn:{x,y,z}, yaw, colliders:[Object3D|Box3], ...PLAYER }
+ */
+function initPlayer(scene, camera, options = {}) {
+  disposePlayer();
+  cfg = { ...PLAYER, ...options };
+  cam = camera; cam.rotation.order = 'YXZ';
+  el = options.domElement || document.body;
+  P.position.set(cfg.spawn.x, cfg.spawn.y, cfg.spawn.z);
+  P.velocity.set(0, 0, 0);
+  P.yaw = cfg.yaw; P.pitch = 0; P.onGround = false;
+  P.isTouch = isTouchDevice();
+  camY = P.position.y + cfg.eyeHeight;
+  if (scene) refreshColliders(scene);
+  (options.colliders || []).forEach((c) => addCollider(c));
+  bindInput();
+  if (P.isTouch) buildTouchUI();
+  P.dead = false; prone = false; P.prone = false; initExtras(scene);
+  ready = true;
+  applyCamera(1);
+}
+
+/** Викликай щокадру: updatePlayer(clock.getDelta()). */
+function updatePlayer(delta) {
+  if (!ready) return;
+  const dt = Math.min(delta, 0.05), pos = P.position, vel = P.velocity;
+  colliders.forEach((c) => { if (c.obj) c.box.setFromObject(c.obj); }); // рухомі колайдери
+  if (stepExtras(dt)) { applyCamera(dt); return; }                       // лазіння руками / мотузка керують тілом
+  windPush = !!train && supTrain && trainDelta.length() / Math.max(dt, 1e-3) > 15;   // > ~54 км/год на даху
+  if (windPush) prone = true;
+  P.prone = prone;
+
+  // --- вхід: клавіатура / джойстик ---
+  const has = (...c) => c.some((k) => keys.has(k));
+  let ix = 0, iz = 0, mag = 0;
+  const ar = (c) => !handMode && keys.has(c);                         // стрілки в режимі рук керують лівою рукою
+  const kx = (has('KeyD') || ar('ArrowRight') ? 1 : 0) - (has('KeyA') || ar('ArrowLeft') ? 1 : 0);
+  const kz = (has('KeyW') || ar('ArrowUp') ? 1 : 0) - (has('KeyS') || ar('ArrowDown') ? 1 : 0);
+  const kl = Math.hypot(kx, kz);
+  if (kl > 0) { ix = kx / kl; iz = kz / kl; mag = 1; }
+  if (joy.id !== null && joy.mag > 0) { ix = joy.dx; iz = -joy.dy; mag = joy.mag; }
+  const run = !prone && (has('ShiftLeft', 'ShiftRight') || joy.run);
+  const speed = cfg.walkSpeed * (run && mag > 0 ? cfg.runMultiplier : 1) * mag * (prone ? 0.3 : 1);
+  const sy = Math.sin(P.yaw), cy = Math.cos(P.yaw);
+  const tx = (cy * ix - sy * iz) * speed, tz = (-sy * ix - cy * iz) * speed;
+  const a = (P.onGround ? cfg.accelGround : cfg.accelAir) * dt;
+  vel.x += THREE.MathUtils.clamp(tx - vel.x, -a, a);
+  vel.z += THREE.MathUtils.clamp(tz - vel.z, -a, a);
+
+  // --- стрибок (буфер натискання + «койот-час» для зручності) ---
+  if (jumpQueued) { jumpQueued = false; if (prone) { if (!windPush) prone = false; } else jumpBuf = 0.12; } else jumpBuf -= dt;   // лежачи «стрибок» = підвестись
+  coyote = P.onGround ? 0.1 : coyote - dt;
+  if (jumpBuf > 0 && coyote > 0) {
+    vel.y = Math.sqrt(2 * cfg.gravity * cfg.jumpHeight);   // v = √(2·g·h) -> рівно 1.2 м
+    P.onGround = false; jumpBuf = 0; coyote = 0;
+  }
+
+  if (P.onGround && supTrain) pos.add(trainDelta);                       // їдемо разом з поїздом (дах)
+  // --- горизонтальний рух зі ковзанням уздовж стін ---
+  const nx = pos.x + vel.x * dt;
+  if (!blockedAt(nx, pos.z, pos.y)) pos.x = nx; else vel.x = 0;
+  const nz = pos.z + vel.z * dt;
+  if (!blockedAt(pos.x, nz, pos.y)) pos.z = nz; else vel.z = 0;
+
+  // --- вертикаль: земля, сходи, перон, стеля ---
+  const prev = pos.y, h = supportHeight(pos.x, pos.z, prev);
+  if (P.onGround && vel.y <= 0 && h >= prev - cfg.stepHeight) {
+    vel.y = 0;                                             // йдемо: підйом по сходинці або спуск «прилипанням»
+    pos.y = h > prev ? Math.min(h, prev + 10 * dt) : h;
+  } else {
+    const wasRising = vel.y > 0;
+    pos.y = prev + vel.y * dt - 0.5 * cfg.gravity * dt * dt;
+    vel.y = Math.max(-45, vel.y - cfg.gravity * dt);
+    P.onGround = false;
+    if (wasRising) {                                       // удар головою об стелю
+      const c = ceilingAbove(pos.x, pos.z, prev + hNow(), pos.y + hNow());
+      if (c !== null) { pos.y = c - hNow() - 0.001; vel.y = 0; }
+    } else if (pos.y <= h + 0.001) {                       // приземлення (на землю або на платформу)
+      const hard = -vel.y > 18, fast = fallTrain > 5;      // сильний удар або зрив з поїзда, що їде
+      pos.y = h; vel.y = 0; P.onGround = true; fallTrain = 0;
+      if (hard || fast) killPlayer('fall');
+    }
+  }
+  if (pos.y < cfg.groundY) { pos.y = cfg.groundY; vel.y = 0; P.onGround = true; }
+
+  P.speed = Math.hypot(vel.x, vel.z);
+  P.running = run && P.speed > cfg.walkSpeed * 0.6;
+  applyCamera(dt);
+}
+
+/** Додати перешкоду/платформу: Object3D (по AABB кожного меша), Box3 або {merge:true} — один бокс на об’єкт. */
+function addCollider(target, opts = {}) {
+  if (target instanceof THREE.Box3) { colliders.push({ box: target.clone(), obj: null, owner: target }); return; }
+  target.updateMatrixWorld(true);
+  const push = (o) => {
+    const box = new THREE.Box3().setFromObject(o);
+    if (!box.isEmpty()) colliders.push({ box, obj: opts.dynamic ? o : null, owner: target, auto: !!opts.auto });
+  };
+  if (opts.merge) push(target);
+  else target.traverse((o) => { if (o.isMesh && o.visible && !o.userData.noCollide) push(o); });
+}
+function removeCollider(target) {
+  for (let i = colliders.length - 1; i >= 0; i--) if (colliders[i].owner === target) colliders.splice(i, 1);
+}
+/** Перескановує сцену: усе з userData.collider = true стає перешкодою/платформою. */
+function refreshColliders(scene) {
+  for (let i = colliders.length - 1; i >= 0; i--) if (colliders[i].auto) colliders.splice(i, 1);
+  const seen = new Set();
+  scene.updateMatrixWorld(true);
+  scene.traverse((o) => {
+    if (!o.userData?.collider || seen.has(o)) return;
+    o.traverse((c) => seen.add(c));
+    addCollider(o, { auto: true, merge: !!o.userData.colliderMerge });
+  });
+}
+function setPlayerPosition(x, y = 0, z = 0, yaw = P.yaw) {
+  P.position.set(x, y, z); P.velocity.set(0, 0, 0); P.yaw = yaw; P.onGround = false;
+  camY = y + cfg.eyeHeight;
+}
+function disposePlayer() {
+  offs.splice(0).forEach((f) => f());
+  ui?.remove(); ui = null; ready = false; keys.clear(); disposeExtras();
+  joy.id = look.id = null;
+}
+
+/* ------------------------------ Колізії ------------------------------ */
+
+// Чи заблокований рух у точку (x,z) для ніг на висоті feet.
+// Перешкоди нижчі за stepHeight не блокують (на них можна піднятися).
+function blockedAt(x, z, feet) {
+  const r = cfg.radius, top = feet + hNow(), step = feet + cfg.stepHeight + 1e-4;
+  for (const { box: b } of colliders) {
+    if (b.max.y <= step || b.min.y >= top) continue;
+    if (x > b.min.x - r && x < b.max.x + r && z > b.min.z - r && z < b.max.z + r) return true;
+  }
+  return false;
+}
+// Найвища опора під ногами (земля або верх платформи/сходинки, що не вище feet + stepHeight).
+function supportHeight(x, z, feet) {
+  const r = cfg.radius * 0.6, lim = feet + cfg.stepHeight + 1e-4;
+  let h = cfg.groundY;
+  for (const { box: b } of colliders) {
+    if (b.max.y > lim || b.max.y <= h) continue;
+    if (x > b.min.x - r && x < b.max.x + r && z > b.min.z - r && z < b.max.z + r) h = b.max.y;
+  }
+  return h;
+}
+// Низ найближчої перешкоди над головою на шляху вгору (або null).
+function ceilingAbove(x, z, head, newHead) {
+  const r = cfg.radius * 0.7; let c = null;
+  for (const { box: b } of colliders) {
+    if (b.min.y < head - 1e-3 || b.min.y > newHead) continue;
+    if (x > b.min.x - r && x < b.max.x + r && z > b.min.z - r && z < b.max.z + r) c = c === null ? b.min.y : Math.min(c, b.min.y);
+  }
+  return c;
+}
+
+/* ------------------------------ Камера ------------------------------ */
+
+function applyCamera(dt) {
+  const target = P.position.y + eyeNow();
+  const k = dt >= 1 || Math.abs(target - camY) > 1 ? 1 : 1 - Math.exp(-dt * (P.onGround ? 28 : 80)); // м’які сходи
+  camY += (target - camY) * k;
+  P.pitch = THREE.MathUtils.clamp(P.pitch, -Math.PI / 2 + 0.01, Math.PI / 2 - 0.01); // без перевертання
+  cam.position.set(P.position.x, camY, P.position.z);
+  cam.rotation.set(P.pitch, P.yaw, 0, 'YXZ');                                      // yaw — повні 360°
+  if (ready) drawExtras();
+}
+
+/* ------------------------------ Керування ------------------------------ */
+
+function isTouchDevice() {
+  return !!window.matchMedia?.('(pointer: coarse)').matches || 'ontouchstart' in window;
+}
+function on(target, type, fn, opts) {
+  target.addEventListener(type, fn, opts);
+  offs.push(() => target.removeEventListener(type, fn, opts));
+}
+const typing = (e) => /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || '');
+
+function bindInput() {
+  on(document, 'keydown', (e) => {
+    if (typing(e)) return;
+    keys.add(e.code);
+    if (e.code === 'Space') { if (!e.repeat) jumpQueued = true; e.preventDefault(); }
+    if (!e.repeat) { if (e.code === 'KeyR') toggleHands(); if (e.code === 'KeyC') toggleProne(); if (e.code === 'KeyG') ropeToggle(); if (e.code === 'KeyF') ropeGrab(); if (e.code === 'KeyH') hitchToggle(); }
+  });
+  on(document, 'keyup', (e) => keys.delete(e.code));
+  on(window, 'blur', () => keys.clear());
+  // миша: PointLock по кліку
+  on(el, 'click', () => { if (!P.isTouch && document.pointerLockElement !== el) el.requestPointerLock?.(); });
+  on(document, 'pointerlockchange', () => { P.locked = document.pointerLockElement === el; });
+  on(document, 'mousemove', (e) => {
+    if (document.pointerLockElement !== el) return;
+    P.yaw -= e.movementX * cfg.mouseSens;
+    P.pitch -= e.movementY * cfg.mouseSens;
+    P.pitch = THREE.MathUtils.clamp(P.pitch, -Math.PI / 2 + 0.01, Math.PI / 2 - 0.01);
+  });
+  // дотик: джойстик ліворуч, огляд праворуч
+  on(document, 'touchstart', (e) => {
+    if (!ui) { P.isTouch = true; buildTouchUI(); }
+    let used = false;
+    for (const t of e.changedTouches) {
+      if (e.target.closest?.('[data-ui],button,input,a,select')) continue;
+      used = true;
+      if (t.clientX < innerWidth / 2 && !handMode && !hitch.on) {
+        if (joy.id !== null) continue;
+        Object.assign(joy, { id: t.identifier, cx: t.clientX, cy: t.clientY, dx: 0, dy: 0, mag: 0, run: false });
+        ui.stick.style.display = 'block'; moveStick(0, 0, false);
+      } else if (look.id === null) Object.assign(look, { id: t.identifier, x: t.clientX, y: t.clientY });
+    }
+    if (used && e.cancelable) e.preventDefault();
+  }, { passive: false });
+  on(document, 'touchmove', (e) => {
+    for (const t of e.changedTouches) {
+      if (t.identifier === joy.id) {
+        const dx = t.clientX - joy.cx, dy = t.clientY - joy.cy, len = Math.hypot(dx, dy) || 1;
+        const raw = len / cfg.joystickRadius, dead = 0.12;
+        joy.dx = dx / len; joy.dy = dy / len;
+        joy.mag = raw < dead ? 0 : Math.min(1, (raw - dead) / (0.85 - dead));
+        if (raw >= 0.95) joy.run = true; else if (raw < 0.8) joy.run = false;   // край джойстика = біг
+        const c = Math.min(len, cfg.joystickRadius);
+        moveStick(joy.dx * c, joy.dy * c, joy.run);
+      } else if (t.identifier === look.id) {
+        P.yaw -= (t.clientX - look.x) * cfg.touchLookSens;
+        P.pitch -= (t.clientY - look.y) * cfg.touchLookSens;
+        look.x = t.clientX; look.y = t.clientY;
+      }
+    }
+    if (e.cancelable && (joy.id !== null || look.id !== null)) e.preventDefault();
+  }, { passive: false });
+  const end = (e) => {
+    for (const t of e.changedTouches) {
+      if (t.identifier === joy.id) { Object.assign(joy, { id: null, dx: 0, dy: 0, mag: 0, run: false }); if (ui) ui.stick.style.display = 'none'; }
+      if (t.identifier === look.id) look.id = null;
+    }
+  };
+  on(document, 'touchend', end); on(document, 'touchcancel', end);
+}
+
+/* ------------------------------ Сенсорний інтерфейс ------------------------------ */
+
+function buildTouchUI() {
+  if (ui) return;
+  document.body.style.touchAction = 'none';
+  const root = document.createElement('div');
+  root.style.cssText = 'position:fixed;inset:0;z-index:50;pointer-events:none;user-select:none;-webkit-user-select:none';
+  const R = cfg.joystickRadius;
+  const stick = document.createElement('div');
+  stick.style.cssText = `display:none;position:fixed;width:${R * 2}px;height:${R * 2}px;border-radius:50%;border:2px solid rgba(255,255,255,.45);background:rgba(255,255,255,.1);margin:-${R}px 0 0 -${R}px`;
+  const knob = document.createElement('div');
+  knob.style.cssText = 'position:absolute;left:50%;top:50%;width:56px;height:56px;margin:-28px 0 0 -28px;border-radius:50%;background:rgba(255,255,255,.55)';
+  stick.appendChild(knob);
+  const btn = document.createElement('button');
+  btn.type = 'button'; btn.textContent = 'Стрибок'; btn.setAttribute('data-ui', '');
+  btn.style.cssText = 'pointer-events:auto;position:fixed;right:calc(22px + env(safe-area-inset-right,0px));bottom:calc(26px + env(safe-area-inset-bottom,0px));width:92px;height:92px;border-radius:50%;border:2px solid rgba(255,255,255,.6);background:rgba(20,20,20,.45);color:#fff;font:600 15px system-ui,sans-serif;touch-action:none;-webkit-tap-highlight-color:transparent';
+  const press = (e) => { e.preventDefault(); e.stopPropagation(); jumpQueued = true; btn.style.background = 'rgba(255,255,255,.35)'; };
+  const release = () => { btn.style.background = 'rgba(20,20,20,.45)'; };
+  btn.addEventListener('pointerdown', press); btn.addEventListener('pointerup', release); btn.addEventListener('pointercancel', release);
+  btn.addEventListener('contextmenu', (e) => e.preventDefault());
+  const pb = document.createElement('button');
+  pb.type = 'button'; pb.textContent = 'Лягти'; pb.setAttribute('data-ui', '');
+  pb.style.cssText = 'display:none;pointer-events:auto;position:fixed;right:calc(124px + env(safe-area-inset-right,0px));bottom:calc(38px + env(safe-area-inset-bottom,0px));width:72px;height:72px;border-radius:50%;border:2px solid rgba(255,255,255,.6);background:rgba(20,20,20,.45);color:#fff;font:600 13px system-ui,sans-serif;touch-action:none;-webkit-tap-highlight-color:transparent';
+  pb.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); toggleProne(); });
+  root.append(stick, btn, pb); document.body.appendChild(root);
+  ui = Object.assign(root, { stick, knob, pb });
+}
+function moveStick(x, y, run) {
+  if (!ui) return;
+  ui.stick.style.left = joy.cx + 'px'; ui.stick.style.top = joy.cy + 'px';
+  ui.knob.style.transform = `translate(${x}px,${y}px)`;
+  ui.knob.style.background = run ? 'rgba(255,170,60,.85)' : 'rgba(255,255,255,.55)';
+  ui.stick.style.borderColor = run ? 'rgba(255,170,60,.9)' : 'rgba(255,255,255,.45)';
+}
+
+/* ===================== Дворуке лазіння по поїзду + мотузка ===================== */
+
+let fallTrain = 0, trainSpd = 0;
+let handMode = false, train = null, hud = null, handUI = null, handsRoot = null, scn = null, supTrain = false;
+let btnHands, btnRope, btnGrab, btnHitch, btnPose, ropeSegs = [], ropeHook = null, dots = [];
+const trainBox = new THREE.Box3(), trainPrev = new THREE.Vector3(), trainDelta = new THREE.Vector3();
+const UP = new THREE.Vector3(0, 1, 0);
+/** Вхід двох рук (можна керувати ззовні): j — стік {x,y}∈[-1,1], grip — хват затиснуто. */
+const hands = [-1, 1].map((side) => ({ side, t: null, grip: false, hold: null, near: false, tipL: new THREE.Vector3(), arm: null, palm: null }));
+const clm = { S: new THREE.Vector3(), n: new THREE.Vector3(1, 0, 0), r: new THREE.Vector3(0, 0, -1), on: false };
+const rope = { on: false, N: 18, p: [], q: [], len: 0, max: 14, retract: false, local: false, anchorL: new THREE.Vector3(), anchorW: new THREE.Vector3(), edgeN: new THREE.Vector3(), ride: false, s: 0 };
+const g2l = (v) => train.group.worldToLocal(v.clone()), l2g = (v) => train.group.localToWorld(v.clone());
+
+/** Підключити поїзд: bindTrain(getTrain(), trainInfo) — з train.js. Поїзд стає твердим тілом, дахом і стіною для лазіння. */
+function bindTrain(group, info) {
+  train = { group, info, local: new THREE.Box3(new THREE.Vector3(-info.halfX, 0, -info.halfZ), new THREE.Vector3(info.halfX, info.roofY, info.halfZ)) };
+  group.updateMatrixWorld(true); trainPrev.copy(group.position);
+  trainBox.copy(train.local).applyMatrix4(group.matrixWorld);
+  colliders.push({ box: trainBox, obj: null, owner: group });
+}
+/** Смерть (для проводів, поїзда тощо): onDeath(reason) задається в options initPlayer. */
+function killPlayer(reason = 'unknown') {
+  if (P.dead) return; P.dead = true; handMode = false; clm.on = false; rope.ride = false; hitch.on = false; cfg.onDeath?.(reason);
+}
+/** Гравець на поїзді (дах, стіна, режим рук, мотузка)? */
+function isOnTrain() { return !!train && !P.dead && (supTrain || clm.on || rope.ride || handMode || hitch.on); }
+/** Позиція ніг гравця в локальних координатах поїзда. */
+function trainLocalPos() { return train ? g2l(P.position) : null; }
+/** Силоміць зняти з поїзда: відпускає хвати/мотузку й ставить гравця в (x,y,z). */
+function dragOff(x, y, z, yaw = P.yaw) {
+  hands.forEach((h) => { h.hold = null; h.grip = false; });
+  rope.on = rope.ride = rope.retract = false; handMode = false; clm.on = false; hitch.on = false; fallTrain = 0; prone = false; P.prone = false; jumpQueued = false;
+  setPlayerPosition(x, y, z, yaw); P.pitch = 0;
+}
+function respawn() {
+  hands.forEach((h) => { h.hold = null; h.grip = false; }); rope.on = rope.ride = false; handMode = false; clm.on = false; fallTrain = 0; prone = false; P.prone = false; hitch.on = false;
+  setPlayerPosition(cfg.spawn.x, cfg.spawn.y, cfg.spawn.z, cfg.yaw); P.dead = false;
+}
+
+function stepExtras(dt) {
+  if (P.dead) return true;
+  if (train) {
+    train.group.updateMatrixWorld(true);
+    trainBox.copy(train.local).applyMatrix4(train.group.matrixWorld);
+    trainDelta.copy(train.group.position).sub(trainPrev); trainPrev.copy(train.group.position);
+    trainSpd = trainDelta.length() / Math.max(dt, 1e-3);
+    const b = trainBox, p = P.position, r = cfg.radius, inXZ = (m) => p.x > b.min.x - m && p.x < b.max.x + m && p.z > b.min.z - m && p.z < b.max.z + m;
+    supTrain = P.onGround && Math.abs(p.y - b.max.y) < 0.02 && inXZ(0);
+    if (!supTrain && !clm.on && !rope.ride && !hitch.on && p.y < b.max.y - 0.3 && inXZ(r) && trainDelta.length() / dt > 3) killPlayer('train'); // наїхав поїзд
+  }
+  if (rope.on) ropeStep(dt);
+  if (hitch.on) { hitchStep(dt); if (hitch.on) return true; }
+  const climbing = handMode && handsStep(dt);
+  return climbing || rope.ride;
+}
+
+/* ---------- Лазіння: стіна, хвати, дві руки ---------- */
+
+// Хвати — решітка на стіні: рядки через 0.9 м (останній — край даху), стовпці через 1.6 м.
+function nearHold(q) {
+  const { halfX: hx, halfZ: hz, roofY } = train.info, xf = clm.n.x !== 0;
+  const ext = (xf ? hz : hx) - 0.3, u = xf ? q.z : q.x;           // хват у будь-якій точці стіни, без сітки
+  const col = THREE.MathUtils.clamp(u, -ext, ext);
+  const y = THREE.MathUtils.clamp(q.y, 0.9, roofY);
+  return xf ? new THREE.Vector3(clm.n.x * hx, y, col) : new THREE.Vector3(col, y, clm.n.z * hz);
+}
+function wallFor(lp) {
+  const { halfX: hx, halfZ: hz, roofY } = train.info;
+  if (lp.y > roofY - 0.5) return null;
+  const dx = Math.abs(lp.x) - hx, dz = Math.abs(lp.z) - hz;
+  if (dx >= -0.2 && dx < 1.5 && Math.abs(lp.z) < hz + 0.2) return new THREE.Vector3(Math.sign(lp.x), 0, 0);
+  if (dz >= -0.2 && dz < 1.5 && Math.abs(lp.x) < hx + 0.2) return new THREE.Vector3(0, 0, Math.sign(lp.z));
+  return null;
+}
+function toggleHands() {
+  if (!train || P.dead || hitch.on) return;
+  if (handMode) {                                     // вихід: усі хвати відпускаються
+    handMode = false; hands.forEach((h) => { h.hold = null; h.grip = false; });
+    if (clm.on) { clm.on = false; P.velocity.copy(trainDelta).multiplyScalar(0); P.onGround = false; }
+    return;
+  }
+  const w = wallFor(g2l(P.position)); if (!w) return;
+  clm.n.copy(w); clm.r.crossVectors(w.clone().negate(), UP); handMode = true; prone = false; P.prone = false;
+  const d = w.clone().transformDirection(train.group.matrixWorld).negate();
+  P.yaw = Math.atan2(-d.x, -d.z); P.pitch = 0.25;    // повертаємось обличчям до стіни
+}
+const kj = (h) => h.side < 0
+  ? { x: (keys.has('ArrowRight') ? 1 : 0) - (keys.has('ArrowLeft') ? 1 : 0), y: (keys.has('ArrowUp') ? 1 : 0) - (keys.has('ArrowDown') ? 1 : 0) }
+  : { x: (keys.has('KeyL') ? 1 : 0) - (keys.has('KeyJ') ? 1 : 0), y: (keys.has('KeyI') ? 1 : 0) - (keys.has('KeyK') ? 1 : 0) };
+
+// Стік руки задає зсув кисті від плеча. Вільна рука тягнеться до хвата й хапається; хапнута — тягне тіло:
+// плече = хват − зсув, тож «стік вниз» підтягує гравця вгору, а вільна рука шукає наступний хват.
+function handsStep(dt) {
+  const { halfX: hx, halfZ: hz, roofY } = train.info, nc = clm.n.x ? 'x' : 'z', sg = clm.n.x || clm.n.z;
+  const fc = (clm.n.x ? hx : hz) * sg;
+  if (!clm.on) { const lp = g2l(P.position); clm.S.set(lp.x, lp.y + 1.45, lp.z); }
+  const T = new THREE.Vector3(); let held = 0;
+  hands.forEach((h) => {
+    const j = h.t || kj(h), ox = h.side * 0.22 + j.x * 0.7, oy = 0.3 + j.y * 0.7, k = Math.min(1, 0.92 / Math.hypot(ox, oy));
+    let x = ox * k, y = oy * k;
+    const free = clm.S.clone().addScaledVector(clm.r, x).addScaledVector(UP, y);
+    free[nc] = fc + sg * 0.03;
+    const nh = nearHold(free);
+    const dv = free.clone().sub(clm.S), nd = Math.abs(dv[nc]); dv[nc] = 0;    // досяжність: вздовж стіни ≤ 1.05 м, до стіни ≤ 1.7 м
+    h.near = free.distanceTo(nh) < 0.5 && dv.length() < 1.05 && nd < 1.7;
+    const engaged = !!h.t || h.grip || j.x !== 0 || j.y !== 0;               // палець на стіку / клавіші руки / кнопка миші
+    if (!engaged) h.hold = null; else if (!h.hold && h.near) h.hold = nh;     // торкнулась поїзда — зачепилась сама; відпустив стік — відпустила
+    h.tipL.copy(clm.S).add(free.sub(clm.S).clampLength(0, 1.05));
+    if (h.hold) {
+      // рука на хваті: стік ковзає хватом по стіні (вгору — лізеш вгору, вбік — вбік), тіло їде за рукою
+      const sp = 1.7;
+      h.hold = nearHold(h.hold.clone().addScaledVector(clm.r, j.x * sp * dt).addScaledVector(UP, j.y * sp * dt));
+      x = h.side * 0.22; y = 0.5;
+      const nat = clm.S.clone().addScaledVector(clm.r, x).addScaledVector(UP, y), d = h.hold.clone().sub(nat); d[nc] = 0;
+      if (d.length() > 0.9) { d.setLength(0.9); h.hold.copy(nat).add(d); h.hold[nc] = fc; }      // хват не відривається далі довжини руки
+      held++; T.add(h.hold).addScaledVector(clm.r, -x).addScaledVector(UP, -y);
+    }
+  });
+  if (!held) {
+    if (clm.on) { clm.on = false; fallTrain = trainDelta.length() / Math.max(dt, 1e-3); P.velocity.copy(trainDelta).divideScalar(Math.max(dt, 1e-3)).clampLength(0, 8); P.onGround = false; }
+    return false;
+  }
+  T.divideScalar(held); T[nc] = fc + sg * 0.4; T.y = Math.max(T.y, 1.45);
+  clm.S.lerp(T, 1 - Math.exp(-dt * 10)); clm.on = true; fallTrain = 0;
+  const topOut = hands.some((h) => h.hold && h.hold.y >= roofY - 1e-3 && (h.t || kj(h)).y > 0.3);
+  if (topOut) {   // виліз на дах: рука біля краю й стік вгору
+    const f = clm.S.clone(); f.y = roofY; f[nc] = fc - sg * 0.5;
+    P.position.copy(l2g(f)); P.velocity.set(0, 0, 0); P.onGround = true;
+    handMode = false; clm.on = false; hands.forEach((h) => { h.hold = null; h.grip = false; });
+    return false;
+  }
+  const f = clm.S.clone(); f.y -= 1.45;
+  P.position.copy(l2g(f)); P.velocity.set(0, 0, 0); P.onGround = false;
+  const sh = supportHeight(P.position.x, P.position.z, P.position.y + 1.0); if (P.position.y < sh) P.position.y = sh;   // не провалюватись у перон
+  return true;
+}
+
+/* ---------- Мотузка: верле-ланцюг із вітром ---------- */
+
+const ropeSeg = () => Math.max(rope.len, 0.05) / (rope.N - 1);
+const ropeAnchorW = () => (rope.local ? l2g(rope.anchorL) : rope.anchorW.clone());
+const ropeEdgeW = () => (rope.local ? rope.edgeN.clone().transformDirection(train.group.matrixWorld) : rope.edgeN.clone());
+
+function ropeToggle() {
+  if (P.dead) return;
+  if (rope.on) { rope.retract = !rope.retract; return; }
+  if (!P.onGround || P.position.y < 0.3) return;           // лише з даху, мосту чи перона
+  if (train && supTrain) {
+    const lp = g2l(P.position), sx = Math.sign(lp.x) || 1;
+    rope.local = true; rope.anchorL.set(sx * train.info.halfX, train.info.roofY, lp.z); rope.edgeN.set(sx, 0, 0);
+  } else {
+    rope.local = false; rope.edgeN.set(-Math.sin(P.yaw), 0, -Math.cos(P.yaw));
+    rope.anchorW.copy(P.position).addScaledVector(rope.edgeN, 0.8);
+  }
+  const a = ropeAnchorW(), e = ropeEdgeW();
+  rope.p = Array.from({ length: rope.N }, () => a.clone().addScaledVector(e, 0.3));
+  rope.q = rope.p.map((v) => v.clone());
+  Object.assign(rope, { on: true, len: 0.5, retract: false, ride: false, s: 0 });
+}
+function ropeGrab() {
+  if (!rope.on || P.dead) return;
+  if (rope.ride) { ropeRelease(); return; }
+  const eye = P.position.clone().add(new THREE.Vector3(0, cfg.eyeHeight, 0)), seg = ropeSeg();
+  let bi = -1, bd = 1.8;
+  rope.p.forEach((v, i) => { const d = v.distanceTo(eye); if (d < bd) { bd = d; bi = i; } });
+  if (bi >= 0) { rope.ride = true; rope.s = bi * seg; rope.retract = false; prone = false; P.prone = false; }
+}
+function ropeRelease() {
+  const k = Math.min(rope.N - 2, Math.floor(rope.s / ropeSeg()));
+  P.velocity.copy(rope.p[k]).sub(rope.q[k]).multiplyScalar(240).clampLength(0, 10);
+  rope.ride = false; P.onGround = false; fallTrain = trainSpd;          // зірвався/стрибнув з мотузки: на швидкості поїзда — смерть при приземленні
+}
+function ropeStep(dt) {
+  const R = rope, N = R.N, seg = ropeSeg(), h = dt / 4, has = (c) => keys.has(c);
+  if (R.retract && !R.ride) { R.len -= 5 * dt; if (R.len < 0.5) { R.on = false; R.retract = false; return; } }
+  else if (R.len < R.max) R.len = Math.min(R.max, R.len + 4 * dt);
+  const rx = new THREE.Vector3(Math.cos(P.yaw), 0, -Math.sin(P.yaw));
+  let climb = 0, swing = (has('KeyE') ? 1 : 0) - (has('KeyQ') ? 1 : 0);
+  if (R.ride) {
+    if (jumpQueued) { jumpQueued = false; ropeRelease(); }
+    climb = (has('KeyW') || has('ArrowUp') ? 1 : 0) - (has('KeyS') || has('ArrowDown') ? 1 : 0) + (joy.id !== null ? -joy.dy * joy.mag : 0);
+    swing = (has('KeyD') || has('ArrowRight') ? 1 : 0) - (has('KeyA') || has('ArrowLeft') ? 1 : 0) + (joy.id !== null ? joy.dx * joy.mag : 0);
+    R.s = THREE.MathUtils.clamp(R.s - climb * 2.5 * dt, 0, R.len);
+  }
+  const k = Math.min(N - 2, Math.floor(R.s / seg));
+  const iw = (i) => (i === N - 1 ? 0.35 : R.ride && Math.abs(i * seg - R.s) < seg ? 0.05 : 1);   // гак і гравець — важкі
+  for (let i = R.ride ? k : N - 1; i < N && swing; i++) R.p[i].addScaledVector(rx, swing * 8 * dt * dt);
+  const v = new THREE.Vector3(), b = trainBox.clone().expandByScalar(0.04);
+  for (let it = 0; it < 4; it++) {
+    R.p[0].copy(ropeAnchorW()); R.q[0].copy(R.p[0]);                       // якір їде разом з поїздом
+    for (let i = 1; i < N; i++) {
+      v.subVectors(R.p[i], R.q[i]); R.q[i].copy(R.p[i]);
+      const speed = v.length() / h;                                         // опір повітря ~ v² -> мотузку здуває назад
+      R.p[i].addScaledVector(v, 1 - 0.0036 * iw(i) * speed * h).y -= 9.8 * h * h;
+    }
+    for (let c = 0; c < 10; c++) for (let i = 0; i < N - 1; i++) {
+      const a = R.p[i], bb = R.p[i + 1], d = v.subVectors(bb, a), dist = d.length() || 1e-6;
+      const wa = i === 0 ? 0 : iw(i), wb = iw(i + 1), f = (dist - seg) / dist / (wa + wb);
+      a.addScaledVector(d, f * wa); bb.addScaledVector(d, -f * wb);
+    }
+    for (let i = 1; i < N; i++) {
+      const q = R.p[i]; if (q.y < 0.03) q.y = 0.03;
+      if (train && q.x > b.min.x && q.x < b.max.x && q.z > b.min.z && q.z < b.max.z && q.y > b.min.y && q.y < b.max.y) {
+        const m = [[q.x - b.min.x, 'x', b.min.x], [b.max.x - q.x, 'x', b.max.x], [q.z - b.min.z, 'z', b.min.z], [b.max.z - q.z, 'z', b.max.z], [b.max.y - q.y, 'y', b.max.y]].sort((u, w) => u[0] - w[0])[0];
+        q[m[1]] = m[2];                                                      // мотузка не проходить крізь вагон
+      }
+    }
+  }
+  if (!R.ride) return;
+  const f = R.s / seg - k, hand = R.p[k].clone().lerp(R.p[k + 1], f);
+  if (R.s < 0.4 && climb > 0.3) {                                           // долізли до краю — на дах/міст
+    P.position.copy(ropeAnchorW()).addScaledVector(ropeEdgeW(), -0.9); P.velocity.set(0, 0, 0); P.onGround = true; R.ride = false; return;
+  }
+  P.position.set(hand.x, hand.y - 2.0, hand.z); P.velocity.set(0, 0, 0); P.onGround = false;
+  if (P.position.y <= 0.05) {
+    P.position.y = 0; P.onGround = true; R.ride = false;
+    if (trainSpd > 5) killPlayer('fall');                                   // спустився на землю, поки поїзд їде — смерть
+  }
+}
+
+/* ---------- Зачеп за ніс і гармошку ----------
+   H — зачепитись/відчепитись (біля носа спереду або збоку біля гармошки між вагонами); C — на носі лягти на спину, на гармошці сісти.
+   Space — зірватись/зіскочити. На ході (> ~54 км/год) стоячи не втримаєшся — лише лежачи/сидячи. Зіскок на швидкому поїзді — смерть. */
+
+const hitch = { on: false, kind: '', pose: 'stand', side: 1, gz: 0, y: 1, p: new THREE.Vector3(), tgt: new THREE.Vector3(), eye: 1.7, tEye: 1.7, dir: new THREE.Vector3(0, 0, 1), pitch0: 0, x: 0 };
+const wrapA = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+const hVis = (o) => { for (let q = o; q; q = q.parent) if (!q.visible) return false; return true; };
+
+// профіль носа: де кінчик і як піднімається верх (променями по мешах моделі, один раз)
+function noseProfile() {
+  if (train.prof) return train.prof;
+  const { halfZ: hz, roofY } = train.info, meshes = [], M = train.group.matrixWorld, ray = new THREE.Raycaster();
+  train.group.updateMatrixWorld(true);
+  train.group.children[0]?.traverse((o) => { if (o.isMesh && hVis(o) && !/front_?lights/i.test(o.parent?.name || '')) meshes.push(o); });
+  const cast = (o, d) => { ray.set(l2g(o), d.clone().transformDirection(M)); ray.far = 60; const h = ray.intersectObjects(meshes, false)[0]; return h ? g2l(h.point) : null; };
+  let tipZ = hz;
+  for (const y of [1.0, 1.4, 0.8, 1.8]) { const h = cast(new THREE.Vector3(0, y, hz + 6), new THREE.Vector3(0, 0, -1)); if (h) { tipZ = THREE.MathUtils.clamp(h.z, hz - 1.5, hz + 0.5); break; } }
+  const top = (z) => { const h = cast(new THREE.Vector3(0, roofY + 1.5, z), new THREE.Vector3(0, -1, 0)); return h ? h.y : null; };
+  const headZ = tipZ - 2.3, headY = top(headZ) ?? 3.4, ya = top(tipZ - 1.2), yb = top(tipZ - 3.4);
+  const alpha = THREE.MathUtils.clamp(ya != null && yb != null ? Math.atan2(yb - ya, 2.2) : 0.8, 0.15, 1.3);   // кут нахилу носа
+  return (train.prof = { tipZ, headZ, headY, alpha });
+}
+
+function hitchCandidate() {
+  if (!train || !ready || P.dead || hitch.on || handMode || rope.ride || clm.on) return null;
+  const lp = g2l(P.position), { halfX: hx, halfZ: hz, roofY } = train.info;
+  const gangs = train.info.gangs && train.info.gangs.length ? train.info.gangs : [{ z: 0, y: 1 }];      // якщо вузли гармошки не знайшлись — середина поїзда
+  if (lp.y > roofY - 0.6) {                                                      // на даху: зверху на гармошці
+    if (Math.abs(lp.x) < hx) for (const g of gangs) if (Math.abs(lp.z - g.z) < 2.6) return { kind: 'top', side: 1, gz: g.z, y: roofY - 0.35, x: THREE.MathUtils.clamp(lp.x, -0.8, 0.8) };
+    return null;
+  }
+  if (lp.y > 2.4) return null;
+  if (lp.z > hz - 0.3 && lp.z < hz + 2.6 && Math.abs(lp.x) < 1.8) return { kind: 'nose', side: Math.sign(lp.x) || 1, gz: hz, y: 0.6 };
+  for (const g of gangs)
+    if (Math.abs(lp.z - g.z) < 2.6 && Math.abs(lp.x) > hx - 0.4 && Math.abs(lp.x) < hx + 6)           // з будь-якого місця перону чи колії поряд
+      return { kind: 'gang', side: Math.sign(lp.x) || 1, gz: g.z, y: THREE.MathUtils.clamp(g.y, 0.7, 1.5) };
+  return null;
+}
+
+function hitchSetPose(pose) {
+  const hx = train.info.halfX;
+  hitch.pose = pose;
+  if (hitch.kind === 'nose') {
+    const pr = noseProfile();
+    if (pose === 'lie') { hitch.tgt.set(0, pr.headY, pr.headZ); hitch.tEye = 0.28; hitch.pitch0 = Math.min(1.3, Math.PI / 2 - pr.alpha + 0.2); }   // лежиш на спині на скосі носа, дивишся вгору
+    else { hitch.tgt.set(0, 0.6, pr.tipZ + 0.4); hitch.tEye = 1.7; hitch.pitch0 = 0.1; }                                                           // стоїш на буфері перед носом
+    hitch.dir.set(0, 0, 1);
+  } else {
+    const top = hitch.kind === 'top';
+    hitch.tgt.set(top ? hitch.x : hitch.side * (hx + 0.12), hitch.y, hitch.gz);                                                                                    // на гармошці збоку
+    hitch.tEye = pose === 'sit' ? 0.75 : 1.65; hitch.pitch0 = 0.05;
+    if (top) hitch.dir.set(0, 0, 1); else hitch.dir.set(hitch.side, 0, 0);
+  }
+  const d = hitch.dir.clone().transformDirection(train.group.matrixWorld);
+  P.yaw = Math.atan2(-d.x, -d.z); P.pitch = hitch.pitch0;
+}
+
+function hitchStart(c) {
+  const lp = g2l(P.position), hz = train.info.halfZ;
+  Object.assign(hitch, { on: true, kind: c.kind, side: c.side, y: c.y, x: c.x || 0 });
+  hitch.gz = c.kind === 'nose' ? 0 : THREE.MathUtils.clamp(THREE.MathUtils.clamp(lp.z, c.gz - 1.3, c.gz + 1.3), -hz + 0.5, hz - 0.5);
+  hitch.p.copy(lp); hitch.eye = prone ? 0.45 : cfg.eyeHeight;
+  prone = false; P.prone = false; P.velocity.set(0, 0, 0); P.onGround = false; fallTrain = 0;
+  hitchSetPose('stand');
+}
+
+function hitchRelease() {
+  if (!hitch.on) return;
+  const hx = train.info.halfX, lp = hitch.p.clone();
+  let top = false;
+  if (hitch.kind === 'nose') { lp.x = 0; lp.z = noseProfile().tipZ + 0.9; lp.y = Math.min(lp.y, 1.5) + 0.1; }   // зіскакуєш уперед
+  else if (hitch.kind === 'top') { lp.x = hitch.x; lp.z = Math.min(hitch.gz + 2.3, train.info.halfZ - 0.5); lp.y = train.info.roofY; top = true; }   // назад на дах
+  else { lp.x = hitch.side * (hx + 1.9); lp.y = hitch.y + 0.1; }                                                // убік (з боку перону — на перон)
+  hitch.on = false; prone = false; P.prone = false;
+  P.position.copy(l2g(lp)); P.velocity.copy(trainDelta).setLength(Math.min(trainSpd, 8)); P.onGround = false; P.pitch = 0;
+  if (top) { P.velocity.set(0, 0, 0); P.onGround = true; fallTrain = 0; return; }                                 // на дах — без падіння
+  fallTrain = trainSpd;                                                                                           // зіскочив на ходу — смерть при приземленні
+}
+
+function hitchToggle() {
+  if (!ready || !train || P.dead) return;
+  if (hitch.on) { hitchRelease(); return; }
+  const c = hitchCandidate(); if (c) hitchStart(c);
+}
+function hitchPoseToggle() {
+  if (!hitch.on) return;
+  const low = hitch.kind === 'nose' ? 'lie' : 'sit';
+  if (hitch.pose === low) { if (trainSpd > 15) return; hitchSetPose('stand'); } else hitchSetPose(low);          // під вітром підвестись не можна
+}
+
+function hitchStep(dt) {
+  const low = hitch.kind === 'nose' ? 'lie' : 'sit';
+  if (jumpQueued) { jumpQueued = false; hitchRelease(); return; }
+  if (hitch.pose !== low && trainSpd > 15) hitchSetPose(low);                      // на ході вітер змушує пригнутись / лягти
+  const k = 1 - Math.exp(-dt * 8);
+  hitch.p.lerp(hitch.tgt, k); hitch.eye += (hitch.tEye - hitch.eye) * k;
+  const lie = hitch.pose === 'lie', d = hitch.dir.clone().transformDirection(train.group.matrixWorld), base = Math.atan2(-d.x, -d.z), lim = lie ? 1.1 : hitch.kind === 'top' ? 3.2 : 2.0;
+  P.yaw = base + THREE.MathUtils.clamp(wrapA(P.yaw - base), -lim, lim);
+  P.pitch = THREE.MathUtils.clamp(P.pitch, lie ? 0 : -1.4, 1.5);
+  P.position.copy(l2g(hitch.p)); P.velocity.set(0, 0, 0); P.onGround = false; P.prone = lie; fallTrain = 0;
+}
+function hitchState() { return { on: hitch.on, kind: hitch.kind, pose: hitch.pose }; }
+
+/* ---------- Візуал і інтерфейс ---------- */
+
+function initExtras(scene) {
+  disposeExtras(); scn = scene; scene.add(cam);
+  handsRoot = new THREE.Group(); cam.add(handsRoot);
+  const sleeve = new THREE.MeshBasicMaterial({ color: 0x2b3a55 });
+  hands.forEach((h) => {
+    h.arm = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.05, 1, 8), sleeve);
+    h.palm = new THREE.Mesh(new THREE.SphereGeometry(0.075, 10, 8), new THREE.MeshBasicMaterial());
+    [h.arm, h.palm].forEach((m) => { m.material.depthTest = false; m.renderOrder = 998; handsRoot.add(m); });
+  });
+  const dm = new THREE.MeshBasicMaterial({ color: 0xffd43b });
+  dots = Array.from({ length: 25 }, () => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 6), dm); m.visible = false; scene.add(m); return m; });
+  const rm = new THREE.MeshLambertMaterial({ color: 0x8a6b3f });
+  ropeSegs = Array.from({ length: rope.N - 1 }, () => { const m = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 1, 5), rm); m.visible = false; scene.add(m); return m; });
+  ropeHook = new THREE.Mesh(new THREE.OctahedronGeometry(0.14), new THREE.MeshStandardMaterial({ color: 0x9aa0a6, metalness: 0.8, roughness: 0.3 }));
+  ropeHook.visible = false; scene.add(ropeHook);
+  hud = document.createElement('div');
+  hud.style.cssText = 'position:fixed;left:50%;bottom:calc(14px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:51;display:flex;gap:8px;flex-wrap:wrap;justify-content:center;max-width:70vw;pointer-events:none';
+  const mk = (fn) => {
+    const bt = document.createElement('button'); bt.type = 'button'; bt.setAttribute('data-ui', '');
+    bt.style.cssText = 'display:none;pointer-events:auto;padding:10px 14px;border-radius:12px;border:2px solid rgba(255,255,255,.6);background:rgba(20,20,20,.6);color:#fff;font:600 13px system-ui,sans-serif;touch-action:none';
+    bt.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); fn(); }); hud.append(bt); return bt;
+  };
+  btnHands = mk(toggleHands); btnRope = mk(ropeToggle); btnGrab = mk(ropeGrab); btnHitch = mk(hitchToggle); btnPose = mk(hitchPoseToggle);
+  document.body.appendChild(hud);
+  on(document, 'mousedown', (e) => { if (handMode && document.pointerLockElement && e.button !== 1) hands[e.button === 2 ? 1 : 0].grip = true; });
+  on(document, 'mouseup', (e) => { hands[e.button === 2 ? 1 : 0].grip = false; });
+  on(document, 'contextmenu', (e) => { if (handMode) e.preventDefault(); });
+  if (!P.isTouch) return;
+  handUI = document.createElement('div');                   // два окремі джойстики + кнопки хвату
+  handUI.style.cssText = 'display:none;position:fixed;inset:0;z-index:50;pointer-events:none;user-select:none;-webkit-user-select:none';
+  hands.forEach((h) => {
+    const L = h.side < 0, edge = `${L ? 'left' : 'right'}:calc(18px + env(safe-area-inset-${L ? 'left' : 'right'},0px))`;
+    const base = document.createElement('div'), knob = document.createElement('div');
+    base.setAttribute('data-ui', '');
+    base.style.cssText = `pointer-events:auto;touch-action:none;position:absolute;${edge};bottom:calc(30px + env(safe-area-inset-bottom,0px));width:120px;height:120px;border-radius:50%;border:2px solid rgba(255,255,255,.5);background:rgba(255,255,255,.1)`;
+    knob.style.cssText = 'position:absolute;left:32px;top:32px;width:56px;height:56px;border-radius:50%;background:rgba(255,255,255,.55);pointer-events:none';
+    const mv = (e) => {
+      const r = base.getBoundingClientRect(), dx = e.clientX - r.left - 60, dy = e.clientY - r.top - 60, len = Math.hypot(dx, dy), k = len > 56 ? 56 / len : 1;
+      h.t = { x: dx * k / 56, y: -dy * k / 56 }; knob.style.transform = `translate(${dx * k}px,${dy * k}px)`;
+    };
+    const stop = () => { h.t = null; knob.style.transform = ''; };
+    base.addEventListener('pointerdown', (e) => { base.setPointerCapture(e.pointerId); mv(e); });
+    base.addEventListener('pointermove', (e) => { if (base.hasPointerCapture(e.pointerId)) mv(e); });
+    base.addEventListener('pointerup', stop); base.addEventListener('pointercancel', stop);
+    const lab = document.createElement('div'); lab.textContent = L ? 'ЛІВА РУКА' : 'ПРАВА РУКА';
+    lab.style.cssText = 'position:absolute;left:0;right:0;top:-20px;text-align:center;color:#fff;font:700 11px system-ui,sans-serif;pointer-events:none;text-shadow:0 0 3px #000';
+    base.append(knob, lab); handUI.append(base);
+  });
+  document.body.appendChild(handUI);
+}
+function disposeExtras() {
+  hud?.remove(); handUI?.remove(); handsRoot?.removeFromParent();
+  [...dots, ...ropeSegs, ropeHook].forEach((m) => m?.removeFromParent());
+  hud = handUI = handsRoot = null; dots = []; ropeSegs = []; ropeHook = null; handMode = false; clm.on = false; rope.on = rope.ride = false; hitch.on = false;
+}
+function drawExtras() {
+  if (!hud) return;
+  cam.updateMatrixWorld(true);
+  const w = train && !handMode && !hitch.on && !P.dead ? wallFor(g2l(P.position)) : null;
+  const show = (b, on_, txt) => { b.style.display = on_ ? 'block' : 'none'; if (txt) b.textContent = txt; };
+  show(btnHands, train && (handMode || w), handMode ? '🖐 ВИЙТИ З РЕЖИМУ РУК [R]' : '🖐 РЕЖИМ РУК [R]');
+  show(btnRope, rope.on || (P.onGround && P.position.y > 0.3), rope.on ? '🪢 ЗАБРАТИ МОТУЗКУ [G]' : '🪢 КИНУТИ / ОПУСТИТИ МОТУЗКУ [G]');
+  show(btnGrab, rope.on, rope.ride ? 'ВІДПУСТИТИ МОТУЗКУ [F]' : 'ЗА МОТУЗКУ [F]');
+  const hc = hitch.on ? null : hitchCandidate();
+  show(btnHitch, hitch.on || hc, hitch.on ? '🔗 ВІДЧЕПИТИСЬ [H]' : hc && hc.kind === 'nose' ? '🔗 ЧІПИТИСЬ ЗА НІС [H]' : '🔗 ЧІПИТИСЬ ЗА ГАРМОШКУ [H]');
+  show(btnPose, hitch.on, hitch.kind === 'nose' ? (hitch.pose === 'lie' ? '🧍 ВСТАТИ [C]' : '🛏 ЛЯГТИ НА СПИНУ [C]') : (hitch.pose === 'sit' ? '🧍 ВСТАТИ [C]' : '🪑 СІСТИ [C]'));
+  if (handUI) handUI.style.display = handMode ? 'block' : 'none';
+  if (ui) {
+    ui.children[1].style.display = handMode ? 'none' : 'block';          // кнопка «Стрибок» ховається в режимі рук
+    ui.pb.style.display = !handMode && !hitch.on && (supTrain || prone) ? 'block' : 'none'; ui.pb.textContent = prone ? 'Встати' : 'Лягти';
+  }
+  handsRoot.visible = handMode;
+  dots.forEach((d) => { d.visible = false; });
+  if (handMode && train) {
+    hands.forEach((h) => {
+      const tip = cam.worldToLocal(l2g(h.hold || h.tipL)), sh = new THREE.Vector3(h.side * 0.2, -0.32, -0.1), d = tip.clone().sub(sh), len = d.length();
+      h.arm.position.copy(sh).addScaledVector(d, 0.5); h.arm.quaternion.setFromUnitVectors(UP, d.normalize()); h.arm.scale.y = len;
+      h.palm.position.copy(tip); h.palm.material.color.set(h.hold ? 0x44dd66 : h.near ? 0xffd43b : 0xd9a47c);   // індикатор захвату
+    });
+  }
+  ropeSegs.forEach((m, i) => {
+    m.visible = rope.on; if (!rope.on) return;
+    const a = rope.p[i], b = rope.p[i + 1], d = b.clone().sub(a);
+    m.position.copy(a).addScaledVector(d, 0.5); m.scale.y = d.length() || 1e-3; m.quaternion.setFromUnitVectors(UP, d.normalize());
+  });
+  if (ropeHook) { ropeHook.visible = rope.on; if (rope.on) ropeHook.position.copy(rope.p[rope.N - 1]); }
+}
+
+return { initPlayer, updatePlayer, bindTrain, toggleProne, respawn, killPlayer, isOnTrain, trainLocalPos, dragOff, hitchState, playerState, addCollider, removeCollider, refreshColliders, setPlayerPosition, disposePlayer, hands, PLAYER };
+})();
+
+const { initTrain, updateTrain, resetTrain, holdTrain, togglePantograph, getTrain, getStop, getUpcomingStops, trainState, trainInfo } = TRAIN;
+const { initPlayer, updatePlayer, bindTrain, respawn, killPlayer, playerState, isOnTrain, trainLocalPos, dragOff, hitchState } = PLAYER_MOD;
+const $ = (id) => document.getElementById(id);
+// адреса моделі (R2): з ?model=…, з пам’яті браузера або з форми на екрані
+let MODEL_URL = '';
+const TILE = 4, PLAT_W = 4, PLAT_H = 0.9, GAP = 0.9;       // плитка землі, розміри перону, зазор до вагона (м)
+const RAIL_LEN = 20000, RAIL_MID = 5000;                   // колія покриває z від −5000 до 15000
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xaab0b6);
+scene.fog = new THREE.Fog(0xaab0b6, 60, 700);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 3000);
+scene.add(new THREE.HemisphereLight(0xdfe6ee, 0x555048, 1.4));
+const sun = new THREE.DirectionalLight(0xffffff, 1.8); sun.position.set(-30, 60, -20); scene.add(sun);
+
+function noiseTex(base) {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d'); g.fillStyle = base; g.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 900; i++) { const v = Math.random() * 255 | 0; g.fillStyle = `rgba(${v},${v},${v},.2)`; g.fillRect(Math.random() * 128, Math.random() * 128, 2, 2); }
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4; return t;
+}
+const lam = (c) => new THREE.MeshLambertMaterial({ color: c });
+const box = (w, h, d, m, x, y, z) => { const o = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); o.position.set(x, y, z); scene.add(o); return o; };
+
+// земля: рухається за гравцем, текстура «прив’язана» до світу
+const gtex = noiseTex('#5d6b4a'); gtex.repeat.set(800 / TILE, 800 / TILE);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(800, 800), new THREE.MeshLambertMaterial({ map: gtex }));
+ground.rotation.x = -Math.PI / 2; scene.add(ground);
+
+// колія: баласт, рейки, шпали
+box(4, 0.06, RAIL_LEN, lam(0x6b645c), 0, 0.03, RAIL_MID);
+[-0.72, 0.72].forEach((x) => box(0.08, 0.14, RAIL_LEN, lam(0x8a8d90), x, 0.07, RAIL_MID));
+const SLP = 420, sleepers = new THREE.InstancedMesh(new THREE.BoxGeometry(2.6, 0.08, 0.25), lam(0x4a3b30), SLP);
+sleepers.frustumCulled = false; scene.add(sleepers);
+const dummy = new THREE.Object3D(); let sleeperC = NaN;
+
+// кінець завантаження → перон, провід, гравець
+function resolveModelUrl() {
+  const q = new URLSearchParams(location.search).get('model');
+  if (q) localStorage.setItem('sapsanModelUrl', q);
+  return q || localStorage.getItem('sapsanModelUrl') || '';
+}
+function askModelUrl() {
+  const m = $('msg');
+  m.style.pointerEvents = 'auto';
+  m.innerHTML = 'Встав адресу моделі з R2:<br>' +
+    '<input id="murl" placeholder="https://pub-…r2.dev/high-speed_train.glb" style="width:80vw;max-width:460px;font-size:14px;padding:6px;margin-top:6px"><br>' +
+    '<button id="mgo" style="margin-top:8px;padding:8px 14px;font-size:14px">Запустити</button>';
+  $('mgo').onclick = () => {
+    const v = $('murl').value.trim();
+    if (!/^https:\/\//.test(v)) { $('murl').style.outline = '2px solid #f55'; return; }
+    localStorage.setItem('sapsanModelUrl', v);
+    location.search = '';                       // перезавантаження з новою адресою
+  };
+}
+
+/* ---------- вокзал: будівля зліва від перону, вихід на перон сходинками ---------- */
+function buildHall() {
+  const HX0 = -40, HX1 = -7.2, HZ = 30, DOOR = 4, H = 5, T = 0.4;
+  const wallM = new THREE.MeshLambertMaterial({ color: 0xcfc9bb });
+  const roofM = lam(0x555555), benchM = lam(0x1f3f8a), concM = lam(0x9a968c);
+  const solid = (w, h, d, m, x, y, z) => { const o = box(w, h, d, m, x, y, z); o.userData.collider = true; return o; };
+
+  // підлога (без колізії — по ній просто ходимо)
+  const floorM = new THREE.MeshLambertMaterial({ map: noiseTex('#8d8a84') });
+  floorM.map.repeat.set(10, 15);
+  box(HX1 - HX0, 0.02, 2 * HZ, floorM, (HX0 + HX1) / 2, 0.01, 0);
+
+  // стіни: північна, південна, задня, східна з отвором під вихід
+  solid(HX1 - HX0, H, T, wallM, (HX0 + HX1) / 2, H / 2, -HZ);
+  solid(HX1 - HX0, H, T, wallM, (HX0 + HX1) / 2, H / 2, HZ);
+  solid(T, H, 2 * HZ, wallM, HX0 + T / 2, H / 2, 0);
+  solid(T, H, HZ - DOOR, wallM, HX1 - T / 2, H / 2, -(HZ + DOOR) / 2);
+  solid(T, H, HZ - DOOR, wallM, HX1 - T / 2, H / 2, (HZ + DOOR) / 2);
+  solid(HX1 - HX0, 0.4, 2 * HZ, roofM, (HX0 + HX1) / 2, H + 0.2, 0);
+
+  // сходинки від підлоги вокзалу до рівня перону (кожна ≤ stepHeight)
+  solid(0.35, 0.45, DOOR * 2, concM, HX1 + 0.175, 0.225, 0);
+  solid(0.4, 0.9, DOOR * 2, concM, -6.65, 0.45, 0);   // від -6.85 до -6.45, до краю перону
+
+  // лавки й каса
+  [[-16, -12], [-16, 12], [-26, -12], [-26, 12]].forEach(([x, z]) => {
+    solid(2.4, 0.5, 0.5, benchM, x, 0.25, z);
+    solid(2.4, 0.5, 0.1, benchM, x, 0.75, z - 0.2);
+  });
+  solid(6, 1.1, 1.2, lam(0x2b4c85), -34, 0.55, 0);
+
+  // табличка «ВОКЗАЛ» на задній стіні
+  const sc = document.createElement('canvas'); sc.width = 1024; sc.height = 256;
+  const g = sc.getContext('2d');
+  g.fillStyle = '#2b4c85'; g.fillRect(0, 0, 1024, 256);
+  g.fillStyle = '#fff'; g.font = 'bold 150px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText('ВОКЗАЛ', 512, 132);
+  const stex = new THREE.CanvasTexture(sc); stex.colorSpace = THREE.SRGBColorSpace;
+  const sign = new THREE.Mesh(new THREE.PlaneGeometry(12, 3), new THREE.MeshBasicMaterial({ map: stex }));
+  sign.position.set(HX0 + T + 0.05, 3.5, 0); sign.rotation.y = Math.PI / 2; scene.add(sign);
+
+  // світло всередині вокзалу
+  [-22, -34].forEach((x) => { const l = new THREE.PointLight(0xfff3dc, 1.2, 25); l.position.set(x, 4.5, 0); scene.add(l); });
+}
+
+/* ---------- ТБ (техніка безпеки): лізуть до тебе, коли залазиш на поїзд, знімають, штраф і зупинка поїзда; кожні 30 с — новий поїзд ---------- */
+const OFFICER = {
+  name: 'ТБ',
+  fine: 1000,                 // штраф, ₴
+  hold: 10,                   // на скільки секунд зупиняють поїзд
+  regenEvery: 30,             // «регенерація» поїзда кожні N секунд
+  count: 2, alertDelay: 2, cooldown: 6,
+  spawnMaxKmh: 40, loseKmh: 55,   // на швидкому поїзді вони не встигають і відстають
+  climbSpeed: 1.5, walkSpeed: 2.8, reach: 1.35, grabTime: 0.5,
+  grabChance: 0.5,            // шанс, що схоплять і зніматимуть; інакше — вирвався
+  retry: 3,                   // пауза перед наступною спробою, с
+};
+const cops = { list: [], alertT: 0, offT: 0, reachT: 0, cd: 0, dragged: false, fines: 0, regenT: 0, grabCd: 0 };
+const copMat = { cam: lam(0xf26a00), pants: lam(0x24344f), skin: lam(0xd9a47c), cap: lam(0xffd43b), band: lam(0xe8e8e8) };
+const copGeo = {
+  torso: new THREE.BoxGeometry(0.46, 0.62, 0.26), head: new THREE.BoxGeometry(0.22, 0.24, 0.22), cap: new THREE.BoxGeometry(0.28, 0.12, 0.28),
+  leg: new THREE.BoxGeometry(0.17, 0.8, 0.18), arm: new THREE.BoxGeometry(0.12, 0.58, 0.12), band: new THREE.BoxGeometry(0.14, 0.1, 0.14),
+};
+const copLabel = (() => {
+  const c = document.createElement('canvas'); c.width = 256; c.height = 112;
+  const g = c.getContext('2d');
+  g.fillStyle = '#1d2a14'; g.beginPath(); g.roundRect(4, 4, 248, 104, 20); g.fill();
+  g.lineWidth = 6; g.strokeStyle = '#ffd43b'; g.stroke();
+  g.fillStyle = '#ffd43b'; g.font = '800 70px system-ui,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(OFFICER.name, 128, 58);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  return new THREE.SpriteMaterial({ map: t, transparent: true });
+})();
+let toastTimer = 0;
+function showToast(html, ms = 4000) {
+  const t = $('toast'); t.innerHTML = html; t.style.display = 'block';
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.style.display = 'none'; }, ms);
+}
+
+function makeCop() {
+  const g = new THREE.Group();
+  const add = (geo, mat, x, y, z, parent = g) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); parent.add(m); return m; };
+  add(copGeo.torso, copMat.cam, 0, 1.16, 0);
+  add(copGeo.head, copMat.skin, 0, 1.6, 0);
+  add(copGeo.cap, copMat.cap, 0, 1.76, 0.01);
+  const legs = [-1, 1].map((s) => { const p = new THREE.Group(); p.position.set(s * 0.12, 0.85, 0); g.add(p); add(copGeo.leg, copMat.pants, 0, -0.4, 0, p); return p; });
+  const arms = [-1, 1].map((s) => { const p = new THREE.Group(); p.position.set(s * 0.3, 1.42, 0); g.add(p); add(copGeo.arm, copMat.cam, 0, -0.27, 0, p); add(copGeo.band, copMat.band, 0, -0.1, 0, p); return p; });
+  const sp = new THREE.Sprite(copLabel); sp.scale.set(0.75, 0.33, 1); sp.position.set(0, 2.15, 0); g.add(sp);
+  g.userData = { legs, arms };
+  return g;
+}
+function animCop(c, dt, moving, climbing, reaching) {
+  const { legs, arms } = c.obj.userData;
+  if (moving) c.ph += dt * (climbing ? 5 : 9);
+  const s = moving ? Math.sin(c.ph) : 0;
+  legs[0].rotation.x = s * 0.7; legs[1].rotation.x = -s * 0.7;
+  if (reaching) { arms[0].rotation.x = arms[1].rotation.x = -1.45; }           // тягнуться руками до гравця
+  else if (climbing) { arms[0].rotation.x = 2.7 + s * 0.4; arms[1].rotation.x = 2.7 - s * 0.4; }   // лізуть по стіні
+  else { arms[0].rotation.x = -s * 0.6; arms[1].rotation.x = s * 0.6; }
+}
+// висота, на якій стоїть людина біля вагона (перон біля перших чотирьох зупинок, інакше земля)
+function standY(z) {
+  for (let i = 0; i < 4; i++) { const st = getStop(i); if (Math.abs(z - st.z) < st.platformLength / 2 - 0.3) return PLAT_H; }
+  return 0;
+}
+function clearCops(setCd = true) {
+  cops.list.forEach((c) => c.obj.removeFromParent());
+  cops.list = []; cops.dragged = false; cops.reachT = 0; cops.offT = 0; cops.alertT = 0; cops.grabCd = 0;
+  if (setCd) cops.cd = OFFICER.cooldown;
+}
+function spawnCops(lp) {
+  const grp = getTrain(); if (!grp) return;
+  if (cops.list.length) clearCops(false);
+  const { halfX, halfZ, roofY } = trainInfo;
+  const side = Math.abs(lp.x) > 0.8 && lp.y < roofY - 0.6 ? Math.sign(lp.x) : -1;    // з боку гравця; якщо він на даху — з боку перону
+  for (let i = 0; i < OFFICER.count; i++) {
+    const obj = makeCop(), z = THREE.MathUtils.clamp(lp.z + (i ? 8 : -8), -halfZ + 1, halfZ - 1);
+    const baseY = side < 0 ? standY(grp.position.z + z) : 0;
+    obj.position.set(side * (halfX + 0.28), baseY, z); grp.add(obj);
+    cops.list.push({ obj, side, mode: 'wall', zOff: (i ? 1 : -1) * 0.8, baseY, ph: Math.random() * 6, near: false });
+  }
+  cops.reachT = 0; cops.offT = 0; cops.dragged = false;
+  showToast(`🚨 ${OFFICER.name} помітили тебе!`, 2500);
+}
+function dragPlayer(lp) {
+  const grp = getTrain(), wz = grp.position.z + lp.z, sy = standY(wz);
+  const px = -(trainInfo.halfX + GAP + PLAT_W / 2);                                   // центр перону
+  dragOff(px, sy, wz, -Math.PI / 2);                                                  // знімають на перон, обличчям до поїзда
+  holdTrain(OFFICER.hold);
+  cops.dragged = true; cops.reachT = 0; cops.offT = 0; cops.cd = 3; cops.fines += OFFICER.fine;
+  cops.list.forEach((c, i) => {
+    c.mode = 'idle'; c.obj.position.set(-(trainInfo.halfX + GAP + 1.0), sy, lp.z + (i ? 0.9 : -0.9)); c.obj.rotation.y = -Math.PI / 2;
+  });
+  showToast(`🦺 ${OFFICER.name} зняли тебе з поїзда<br>💸 Штраф ${OFFICER.fine} ₴<br>🛑 ${OFFICER.name} зупинили Сапсан на ${OFFICER.hold} секунд`, 5000);
+}
+function updateCops(dt) {
+  const grp = getTrain(), lp = trainLocalPos();
+  if (!grp || !lp) return;
+  const on = isOnTrain(), spd = trainState.speedMs;
+  cops.cd = Math.max(0, cops.cd - dt); cops.grabCd = Math.max(0, cops.grabCd - dt);
+
+  // запуск: гравець залазить на поїзд, що стоїть або ледве їде
+  if (on && (!cops.list.length || cops.dragged) && cops.cd <= 0 && spd < OFFICER.spawnMaxKmh / 3.6) {
+    cops.alertT += dt;
+    if (cops.alertT >= OFFICER.alertDelay) { cops.alertT = 0; spawnCops(lp); }
+  } else cops.alertT = Math.max(0, cops.alertT - dt);
+  if (!cops.list.length) return;
+
+  if (cops.dragged) {                                           // після зняття стоять біля перону, поки поїзд тримають
+    if (trainState.holdLeft <= 0) clearCops();
+    else cops.list.forEach((c) => animCop(c, dt, false, false, false));
+    return;
+  }
+  if (!on) { cops.offT += dt; if (cops.offT > 2.5) { clearCops(); return; } } else cops.offT = 0;     // гравець зліз сам — вони йдуть
+  if (spd > OFFICER.loseKmh / 3.6) { clearCops(); showToast(`🚆 Сапсан набрав хід — ${OFFICER.name} відстали`, 2500); return; }
+
+  const { halfX, halfZ, roofY } = trainInfo, pc = lp.y + (playerState.prone ? 0.4 : 1.2), hs = hitchState();
+  const wantSide = lp.y < roofY - 0.6 ? (lp.x < 0 ? -1 : 1) : 0;      // 0 — гравець на даху
+  let near = false;
+  cops.list.forEach((c) => {
+    const o = c.obj.position, tz = THREE.MathUtils.clamp(lp.z + c.zOff, -halfZ + 0.5, halfZ - 0.5);
+    let moving = false;
+    if (c.mode === 'wall') {
+      o.x = c.side * (halfX + 0.28);
+      if (wantSide === c.side || (hs.on && hs.kind === 'nose')) {                                 // лізуть по стіні до гравця
+        const ty = THREE.MathUtils.clamp(lp.y, c.baseY, roofY), dy = ty - o.y, dz = tz - o.z, d = Math.hypot(dy, dz);
+        if (d > 0.05) { const k = Math.min(1, OFFICER.climbSpeed * dt / d); o.y += dy * k; o.z += dz * k; moving = true; }
+      } else {                                                   // гравець на даху або з іншого боку — лізуть на дах
+        const st = OFFICER.climbSpeed * dt;
+        o.y = Math.min(roofY, o.y + st); o.z += THREE.MathUtils.clamp(tz - o.z, -st, st); moving = true;
+        if (o.y >= roofY) { c.mode = 'roof'; o.x = c.side * (halfX - 0.35); o.y = roofY; }
+      }
+    } else {                                                     // біжать дахом
+      o.y = roofY;
+      const tx = wantSide ? wantSide * (halfX - 0.35) : THREE.MathUtils.clamp(lp.x, -halfX + 0.35, halfX - 0.35);
+      const dx = tx - o.x, dz = tz - o.z, d = Math.hypot(dx, dz);
+      if (d > 0.05) { const k = Math.min(1, OFFICER.walkSpeed * dt / d); o.x += dx * k; o.z += dz * k; moving = true; }
+      else if (wantSide) { c.mode = 'wall'; c.side = wantSide; o.x = c.side * (halfX + 0.28); }
+    }
+    c.near = on && Math.hypot(hs.on && hs.kind === 'nose' ? Math.max(0, Math.abs(o.x - lp.x) - 1.3) : o.x - lp.x, o.y + 1.2 - pc, o.z - lp.z) < OFFICER.reach;
+    if (c.near) near = true;
+    c.obj.rotation.y = c.near || c.mode === 'roof' ? Math.atan2(lp.x - o.x, lp.z - o.z) : -c.side * Math.PI / 2;
+    animCop(c, dt, moving, c.mode === 'wall', c.near);
+  });
+  cops.reachT = near && cops.grabCd <= 0 ? cops.reachT + dt : Math.max(0, cops.reachT - dt * 2);
+  if (cops.reachT >= OFFICER.grabTime) {
+    cops.reachT = 0;
+    if (Math.random() < OFFICER.grabChance) dragPlayer(lp);
+    else { cops.grabCd = OFFICER.retry; showToast(`😅 ${OFFICER.name} не втримали тебе — вирвався!`, 2200); }   // можуть і не зняти
+  }
+}
+// кожні 30 с — новий (відновлений) поїзд на першій станції; поки гравець на поїзді чи ТБ діють — чекає
+function updateRegen(dt) {
+  cops.regenT += dt;
+  if (cops.regenT < OFFICER.regenEvery) return;
+  const fresh = trainState.phase === 'dwell' && trainState.currentStop === 0 && trainState.pantographUp;   // поїзд і так новий на старті
+  if (fresh) { cops.regenT = 0; return; }
+  if (isOnTrain() || cops.list.length || trainState.holdLeft > 0) return;
+  resetTrain(); cops.regenT = 0;
+  showToast('🚆 Новий Сапсан прибув на станцію 1', 3000);
+}
+
+/* ---------- Звуки поїзда (WebAudio, синтез): гул, колеса, двигун, вітер на даху, гальма, шипіння повітря, допплер ---------- */
+const SND = (() => {
+  let ctx = null, master, muff, white, brown, muted = false, acc = 0, lastV = 0, brkS = 0, lastSpat = 0.3;
+  const N = {};
+  const set = (p, v, tc = 0.12) => p.setTargetAtTime(v, ctx.currentTime, tc);
+  function chain(buf, type, freq, q) {
+    const s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    s.buffer = buf; s.loop = true; s.start();
+    f.type = type; f.frequency.value = freq; f.Q.value = q; g.gain.value = 0;
+    s.connect(f).connect(g).connect(master);
+    return { s, f, g };
+  }
+  function init() {
+    if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return; }
+    try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
+    master = ctx.createGain(); master.gain.value = muted ? 0 : 0.9;
+    muff = ctx.createBiquadFilter(); muff.type = 'lowpass'; muff.frequency.value = 20000;
+    master.connect(muff).connect(ctx.destination);
+    const n = ctx.sampleRate * 2; white = ctx.createBuffer(1, n, ctx.sampleRate); brown = ctx.createBuffer(1, n, ctx.sampleRate);
+    const w = white.getChannelData(0), b = brown.getChannelData(0); let l = 0;
+    for (let i = 0; i < n; i++) { const r = Math.random() * 2 - 1; w[i] = r; l = (l + 0.02 * r) / 1.02; b[i] = l * 3.5; }
+    N.rum = chain(brown, 'lowpass', 260, 0.7);       // низький гул
+    N.roar = chain(white, 'bandpass', 900, 0.5);     // шум коліс
+    N.wind = chain(white, 'bandpass', 520, 0.4);     // вітер (коли ти на поїзді)
+    N.brk = chain(white, 'bandpass', 2600, 10);      // скрип гальм
+    N.hum = { g: ctx.createGain(), f: ctx.createBiquadFilter(), o: [ctx.createOscillator(), ctx.createOscillator()] };   // тяговий двигун
+    N.hum.f.type = 'lowpass'; N.hum.f.frequency.value = 700; N.hum.g.gain.value = 0;
+    N.hum.o.forEach((o, i) => { o.type = i ? 'triangle' : 'sawtooth'; o.frequency.value = 80; o.connect(N.hum.f); o.start(); });
+    N.hum.f.connect(N.hum.g).connect(master);
+  }
+  function click(vol, pitch = 1, delay = 0) {          // стик рейок
+    if (!ctx) return;
+    const s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain(), t = ctx.currentTime + delay;
+    s.buffer = white; f.type = 'bandpass'; f.frequency.value = 1100 * pitch; f.Q.value = 1.2;
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+    s.connect(f).connect(g).connect(master); s.start(t, Math.random() * 1.5, 0.08);
+  }
+  function hiss(vol = 0.5, dur = 1.8) {                // випуск повітря
+    if (!ctx || ctx.state !== 'running') return;
+    const s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain(), t = ctx.currentTime;
+    s.buffer = white; s.loop = true; f.type = 'highpass'; f.frequency.value = 3500;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol * 0.35, t + 0.06); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    s.connect(f).connect(g).connect(master); s.start(t); s.stop(t + dur + 0.1);
+  }
+  function update(dt) {
+    if (!ctx || ctx.state !== 'running' || !getTrain()) return;
+    const v = trainState.speedMs, vn = Math.min(v / 70, 1.2), tp = trainState.position, hz = trainInfo.halfZ, cp = camera.position;
+    const dxz = Math.abs(cp.z - tp.z), dz = Math.max(0, dxz - hz), d = Math.hypot(Math.abs(cp.x - tp.x), dz, Math.max(0, cp.y - 4) * 0.5);
+    const on = isOnTrain(), spat = on ? 1 : THREE.MathUtils.clamp(60 / (d + 20), 0.02, 1);
+    lastSpat = spat;
+    const vr = v * Math.sign(cp.z - tp.z) * (dz / Math.max(d, 1e-3)), dop = on ? 1 : THREE.MathUtils.clamp(343 / (343 - vr), 0.85, 1.18);   // допплер
+    const t = ctx.currentTime;
+    set(N.rum.g.gain, (0.05 + 0.55 * vn) * spat); N.rum.s.playbackRate.value = dop;
+    set(N.roar.g.gain, 0.5 * Math.pow(vn, 1.3) * spat); N.roar.f.frequency.value = 600 + 700 * vn;
+    const hum = 70 + v * 2.4;
+    N.hum.o[0].frequency.setTargetAtTime(hum * dop, t, 0.1); N.hum.o[1].frequency.setTargetAtTime(hum * 1.505 * dop, t, 0.1);
+    set(N.hum.g.gain, (0.025 + 0.09 * Math.min(vn, 1)) * spat);
+    set(N.wind.g.gain, on ? Math.pow(Math.min(v / 60, 1.3), 2) * 0.55 : 0); N.wind.f.frequency.value = 400 + 500 * vn;
+    const decel = (lastV - v) / Math.max(dt, 1e-3); lastV = v; brkS += (decel - brkS) * Math.min(1, dt * 4);
+    set(N.brk.g.gain, brkS > 0.7 && v > 1.2 && v < 32 ? Math.min(0.1, (brkS - 0.7) * 0.05) * spat : 0); N.brk.f.frequency.value = 1900 + v * 45;
+    acc += v * dt / 12.5;                                                          // кожні ~12 м — «та-дак» на стику
+    if (acc >= 1) { acc %= 1; if (spat > 0.03 && v > 1) { const cv = 0.35 * spat * (0.3 + vn); click(cv, 1); click(cv * 0.8, 0.8, 0.11); } }
+    const inHall = cp.x < -7.2 && cp.x > -40 && Math.abs(cp.z) < 30;               // у вокзалі звук глухіший
+    muff.frequency.setTargetAtTime(inHall ? 700 : 20000, t, 0.2);
+  }
+  function setMuted(m) { muted = !!m; if (master) master.gain.value = muted ? 0 : 0.9; }
+  return { init, update, hiss, setMuted, isMuted: () => muted, spat: () => lastSpat };
+})();
+['pointerdown', 'keydown', 'touchend'].forEach((ev) => addEventListener(ev, () => SND.init(), { passive: true }));
+
+// поїзд сигналить, якщо хтось стоїть на колії попереду нього
+let hornT = 0;
+function updateHorn(dt) {
+  hornT -= dt;
+  const g = getTrain(); if (!g || playerState.dead || isOnTrain() || SND.isMuted()) return;
+  const P = playerState.position, dz = P.z - (trainState.position.z + trainInfo.halfZ);
+  if (Math.abs(P.x) < 1.6 && P.y < 0.6 && dz > -1 && dz < 900 && trainState.speedMs > 3 && hornT <= 0) { TRAIN.honk(); hornT = 2.6; }
+}
+
+/* ---------- Телефон: застосунки «Спідометр» і «Прибуття» ---------- */
+const PH = (() => {
+  const CF = TRAIN.CFG;
+  const css = document.createElement('style');
+  css.textContent = `
+#phoneBtn{position:fixed;right:calc(10px + env(safe-area-inset-right,0px));top:calc(10px + env(safe-area-inset-top,0px));z-index:80;width:44px;height:44px;border-radius:12px;border:2px solid rgba(255,255,255,.6);background:rgba(20,20,20,.65);color:#fff;font-size:22px;touch-action:none;padding:0}
+#phone{position:fixed;right:calc(10px + env(safe-area-inset-right,0px));top:calc(62px + env(safe-area-inset-top,0px));z-index:80;width:210px;height:400px;box-sizing:border-box;border-radius:30px;background:#0b0d12;border:5px solid #262a33;box-shadow:0 8px 26px rgba(0,0,0,.5);display:none;flex-direction:column;overflow:hidden;color:#fff;font:12px system-ui,sans-serif;user-select:none;-webkit-user-select:none;touch-action:none;transform-origin:top right}
+#phone .top{display:flex;justify-content:space-between;align-items:center;padding:7px 16px 3px;font-size:11px;opacity:.85}
+#phone .top span{cursor:pointer}
+#phone .scr{position:relative;flex:1;overflow:hidden}
+#phone .v{position:absolute;inset:0;display:none;padding:6px 10px 4px;flex-direction:column;gap:6px}
+#phone .v.on{display:flex}
+#phone .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding-top:26px}
+#phone .app{background:none;border:0;color:#fff;display:flex;flex-direction:column;align-items:center;gap:5px;font:600 11px system-ui,sans-serif;padding:0}
+#phone .app b{width:58px;height:58px;border-radius:15px;display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:400}
+#phone .app[data-app=speed] b{background:linear-gradient(135deg,#1f6feb,#0b3d91)}
+#phone .app[data-app=arr] b{background:linear-gradient(135deg,#d6182b,#7a0c19)}
+#phone .note{margin-top:auto;font-size:9.5px;opacity:.55;text-align:center;line-height:1.4}
+#phone .hd{font:700 14px system-ui,sans-serif;margin:2px 0 0}
+#phone .card{background:#171b24;border-radius:12px;padding:8px 10px;line-height:1.35}
+#phone .card.big{text-align:center}
+#phone .card .t{font:700 28px ui-monospace,Menlo,monospace;letter-spacing:.5px;margin:2px 0}
+#phone .card small,#phone .row small{opacity:.65;font-size:10.5px}
+#phone .row{display:flex;justify-content:space-between;align-items:center;background:#12151c;border-radius:9px;padding:5px 9px}
+#phone .row b{font:700 13px ui-monospace,Menlo,monospace}
+#phone .home{height:26px;display:flex;align-items:center;justify-content:center}
+#phone .home button{width:70px;height:5px;border-radius:3px;border:0;background:rgba(255,255,255,.55);padding:0}
+#phone svg{width:100%;display:block}
+`;
+  document.head.appendChild(css);
+  const btn = document.createElement('button'); btn.id = 'phoneBtn'; btn.type = 'button'; btn.setAttribute('data-ui', ''); btn.textContent = '📱';
+  const ph = document.createElement('div'); ph.id = 'phone'; ph.setAttribute('data-ui', '');
+  ph.innerHTML = `
+<div class="top"><span id="ph-clock">--:--</span><span id="ph-snd" title="Звук [M]">🔊</span></div>
+<div class="scr">
+  <div class="v on" id="ph-home"><div class="grid">
+    <button class="app" data-app="speed" type="button"><b>⏱</b><span>Спідометр</span></button>
+    <button class="app" data-app="arr" type="button"><b>🚆</b><span>Прибуття</span></button></div>
+    <div class="note">T — телефон · 1 / 2 — застосунки<br>0 — додому · M — звук</div></div>
+  <div class="v" id="ph-speed">
+    <div class="hd">Спідометр</div>
+    <svg viewBox="0 0 200 178"><path id="ga-bg" fill="none" stroke="#232834" stroke-width="12" stroke-linecap="round"/><path id="ga" fill="none" stroke="#2fd36b" stroke-width="12" stroke-linecap="round"/><g id="gt"></g>
+      <line id="gn" x1="100" y1="100" x2="100" y2="38" stroke="#ff5a4d" stroke-width="3" stroke-linecap="round"/><circle cx="100" cy="100" r="6" fill="#ff5a4d"/>
+      <text id="gk" x="100" y="138" text-anchor="middle" fill="#fff" font-size="32" font-weight="700" font-family="ui-monospace,Menlo,monospace">0</text>
+      <text x="100" y="154" text-anchor="middle" fill="#9aa3b2" font-size="11">км/год</text></svg>
+    <div class="card" id="sp-info"></div></div>
+  <div class="v" id="ph-arr">
+    <div class="hd">Прибуття поїздів</div>
+    <div class="card" id="ar-my"></div><div class="card big" id="ar-main"></div><div id="ar-list" style="display:flex;flex-direction:column;gap:4px"></div><div class="card" id="ar-new"></div></div>
+</div>
+<div class="home"><button type="button" aria-label="Додому"></button></div>`;
+  document.body.append(btn, ph);
+  const $p = (id) => ph.querySelector('#' + id);
+  let open = false, view = 'home', shown = 0, tick = 0, sndTimer = 0;
+
+  // шкала спідометра: 0…300 км/год, дуга 270°
+  const A0 = -135, SW = 270, VMAX = 300, CX = 100, CY = 100;
+  const pt = (a, r) => [CX + r * Math.sin(a * Math.PI / 180), CY - r * Math.cos(a * Math.PI / 180)];
+  const arc = (a1, a2, r) => { const [x1, y1] = pt(a1, r), [x2, y2] = pt(a2, r); return `M${x1.toFixed(1)} ${y1.toFixed(1)}A${r} ${r} 0 ${a2 - a1 > 180 ? 1 : 0} 1 ${x2.toFixed(1)} ${y2.toFixed(1)}`; };
+  $p('ga-bg').setAttribute('d', arc(A0, A0 + SW, 78));
+  let ticks = '';
+  for (let k = 0; k <= VMAX; k += 25) {
+    const a = A0 + SW * k / VMAX, major = k % 50 === 0, [x1, y1] = pt(a, major ? 62 : 67), [x2, y2] = pt(a, 71);
+    ticks += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#7c8596" stroke-width="${major ? 2 : 1}"/>`;
+    if (major) { const [tx, ty] = pt(a, 52); ticks += `<text x="${tx.toFixed(1)}" y="${(ty + 3).toFixed(1)}" text-anchor="middle" fill="#9aa3b2" font-size="9">${k}</text>`; }
+  }
+  $p('gt').innerHTML = ticks;
+
+  const fmtT = (s) => { s = Math.max(0, Math.round(s)); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
+  const fmtD = (m) => m < 1000 ? `${Math.round(m)} м` : `${(m / 1000).toFixed(1)} км`;
+
+  // час до зупинки за тим самим законом руху, що й у поїзда
+  function simRun(v0, dist) {
+    const vmax = CF.maxKmh / 3.6, A = CF.accel, Bk = CF.brake, dt = 0.1;
+    let s = 0, v = v0, a = 0, t = 0;
+    while (t < 900) {
+      const d = dist - s;
+      let vT = d > 0 ? Math.min(vmax, Math.sqrt(2 * Bk * 0.85 * d)) : 0; if (d > 0.5) vT = Math.max(vT, 2);
+      const want = THREE.MathUtils.clamp((vT - v) * 1.2, -Bk, A);
+      a += (want - a) * (1 - Math.exp(-dt * 2.5)); v = Math.max(0, v + a * dt); s += v * dt; t += dt;
+      if (s >= dist || (dist - s < 0.4 && v < 5)) break;
+    }
+    return t;
+  }
+  let fullRun = null;
+  const runFull = () => fullRun ?? (fullRun = simRun(0, CF.stopSpacing));
+  let etaNext = 0;
+  function calcEta() {
+    const T = trainState;
+    if (T.phase === 'dwell') etaNext = Math.max(T.dwellLeft, T.holdLeft) + runFull();
+    else etaNext = (T.holdLeft > 0 ? T.holdLeft + 3 : 0) + simRun(T.speedMs, T.distToNextStop);
+  }
+  const phaseName = () => {
+    const T = trainState;
+    if (T.phase === 'dwell') return T.holdLeft > 0 ? `🛑 ${OFFICER.name} тримають поїзд` : 'Стоїть на станції';
+    if (!T.pantographUp) return '⚠ Без живлення';
+    if (T.speedMs < 1) return 'Зупиняється';
+    return T.distToNextStop < 350 && T.speedMs > 12 ? 'Гальмує' : T.speedMs > CF.maxKmh / 3.6 - 3 ? 'Крейсерська швидкість' : 'Розганяється';
+  };
+  function renderSpeed() {
+    const v = trainState.speedKmh;
+    shown += (v - shown) * Math.min(1, 0.2);
+    const a = A0 + SW * Math.min(shown, VMAX) / VMAX;
+    $p('gn').setAttribute('transform', `rotate(${a} 100 100)`);
+    $p('ga').setAttribute('d', a - A0 > 0.8 ? arc(A0, a, 78) : '');
+    $p('ga').setAttribute('stroke', shown < 120 ? '#2fd36b' : shown < 200 ? '#f5b82e' : '#ff5a4d');
+    $p('gk').textContent = Math.round(v);
+  }
+  function renderSpeedInfo() {
+    const T = trainState;
+    $p('sp-info').innerHTML = `${phaseName()}<br><small>${T.phase === 'dwell' ? `відправлення через ${Math.ceil(T.dwellLeft)} с` : `до станції ${T.nextStop + 1}: ${fmtD(T.distToNextStop)}`}</small>`;
+  }
+  function renderArr() {
+    const T = trainState, spacing = CF.stopSpacing, down = !T.pantographUp;
+    const P = playerState.position, mine = Math.max(0, Math.round(P.z / spacing)), st = getStop(mine);
+    let my;
+    if (T.phase === 'dwell' && T.currentStop === mine) my = `<b>На вашій станції</b><br><small>відправлення ${down ? '— без живлення' : `через ${Math.ceil(T.dwellLeft)} с`}</small>`;
+    else if (T.nextStop === mine) my = `<b>Приїде через ${fmtT(etaNext)}</b><br><small>${fmtD(T.distToNextStop)} до вашої станції</small>`;
+    else if (T.nextStop > mine || T.currentStop > mine) my = `<b>Поїзд уже відправився</b><br><small>новий — див. внизу</small>`;
+    else my = `<b>Приїде через ${fmtT(etaNext + (mine - T.nextStop) * (CF.stopDwell + runFull()))}</b>`;
+    $p('ar-my').innerHTML = `<small>Ваша станція</small><br>Станція ${st.index + 1} — ${my}`;
+    $p('ar-main').innerHTML = T.phase === 'dwell'
+      ? `<small>🚉 Сапсан на станції ${T.currentStop + 1}</small><div class="t">${down ? '— —' : fmtT(T.dwellLeft)}</div><small>${down ? '⚠ пантограф опущено' : 'до відправлення'}</small>`
+      : `<small>🚆 Сапсан → станція ${T.nextStop + 1}</small><div class="t">${fmtT(etaNext)}</div><small>${fmtD(T.distToNextStop)} · ${Math.round(T.speedKmh)} км/год</small>`;
+    let rows = '';
+    getUpcomingStops(4).forEach((s) => {
+      let right, sub;
+      if (T.phase === 'dwell' && s.index === T.currentStop) { right = 'зараз'; sub = 'на станції'; }
+      else { const n = s.index - T.nextStop; right = fmtT(etaNext + n * (CF.stopDwell + runFull())); sub = fmtD(T.distToNextStop + n * spacing); }
+      rows += `<div class="row"><span>${s.name}<br><small>${sub}</small></span><b>${right}</b></div>`;
+    });
+    $p('ar-list').innerHTML = rows;
+    const fresh = T.phase === 'dwell' && T.currentStop === 0 && T.pantographUp;
+    $p('ar-new').innerHTML = `<small>Новий Сапсан на станцію 1</small><br>` + (fresh ? '<b>Уже на станції</b>' : cops.regenT >= OFFICER.regenEvery ? '<b>після зходу з поїзда</b>' : `<b>через ${Math.ceil(OFFICER.regenEvery - cops.regenT)} с</b>`);
+  }
+
+  function fit() { const k = Math.min(1, (innerHeight - 76) / 400, (innerWidth - 20) / 210); ph.style.transform = `scale(${Math.max(0.45, k)})`; }
+  function show(v) {
+    view = v;
+    ph.querySelectorAll('.v').forEach((e) => e.classList.toggle('on', e.id === 'ph-' + v));
+    if (v === 'speed') { renderSpeedInfo(); } if (v === 'arr') { calcEta(); renderArr(); }
+  }
+  function toggle(force) { open = force ?? !open; ph.style.display = open ? 'flex' : 'none'; if (open) { fit(); show(view); } }
+  btn.addEventListener('click', () => toggle());
+  ph.querySelectorAll('.app').forEach((b) => b.addEventListener('click', () => show(b.dataset.app)));
+  ph.querySelector('.home button').addEventListener('click', () => show('home'));
+  const snd = $p('ph-snd');
+  const toggleSnd = () => { SND.setMuted(!SND.isMuted()); snd.textContent = SND.isMuted() ? '🔇' : '🔊'; SND.init(); };
+  snd.addEventListener('click', toggleSnd);
+  addEventListener('resize', () => { if (open) fit(); });
+  addEventListener('keydown', (e) => {
+    if (e.repeat || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || '')) return;
+    if (e.code === 'KeyT') toggle(); else if (e.code === 'KeyM') toggleSnd();
+    else if (open && e.code === 'Digit1') show('speed'); else if (open && e.code === 'Digit2') show('arr'); else if (open && (e.code === 'Digit0' || e.code === 'Backspace')) show('home');
+  });
+
+  function update(dt) {
+    if (!open) return;
+    tick -= dt;
+    if (view === 'speed') renderSpeed();
+    if (tick <= 0) {
+      tick = 0.25;
+      $p('ph-clock').textContent = new Date().toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' });
+      if (view === 'speed') renderSpeedInfo();
+      if (view === 'arr') { calcEta(); renderArr(); }
+    }
+  }
+  return { update, toggle };
+})();
+function updatePhone(dt) { PH.update(dt); }
+
+async function start() {
+  MODEL_URL = resolveModelUrl() || 'high-speed_train.glb';   // поруч із index.html на тому ж сайті
+  await initTrain(scene, {
+    camera, modelUrl: MODEL_URL,
+    isMuted: () => SND.isMuted(),
+    onArrive: () => SND.hiss(Math.max(0.15, SND.spat()), 2.2),
+    onDepart: () => SND.hiss(Math.max(0.1, SND.spat() * 0.6), 0.9),
+    onProgress: (f) => { $('msg').textContent = `Завантаження поїзда… ${Math.round(f * 100)}%`; },
+  });
+
+  buildHall();
+  // перони біля перших чотирьох зупинок (з боку −X, внутрішній край на відстані GAP від вагона)
+  const px = -(trainInfo.halfX + GAP + PLAT_W / 2), pm = new THREE.MeshLambertMaterial({ map: noiseTex('#8b8b88') });
+  for (let i = 0; i < 4; i++) {
+    const st = getStop(i);
+    const p = box(PLAT_W, PLAT_H, st.platformLength, pm, px, PLAT_H / 2, st.z);
+    p.userData.collider = true; p.userData.colliderMerge = true;            // player.js підхопить як опору
+    box(0.25, 0.02, st.platformLength, lam(0xd9b84a), px + PLAT_W / 2 - 0.2, PLAT_H + 0.01, st.z);
+  }
+
+  // контактний провід над віссю колії: стоячи на даху безпечно, а стрибок чи розгойдування вгору — смерть
+  const wireY = trainInfo.roofY + 2.3;
+  box(0.05, 0.05, RAIL_LEN, new THREE.MeshBasicMaterial({ color: 0x222222 }), 0, wireY, RAIL_MID);
+
+  initPlayer(scene, camera, {
+    domElement: renderer.domElement,
+    spawn: { x: -24, y: 0, z: 0 }, yaw: -Math.PI / 2,    // у вокзалі, обличчям до виходу на перон
+    onDeath: (why) => {
+      $('dead').textContent = why === 'wire' ? '⚡ Удар струмом від контактного проводу' : why === 'panto' ? '⚡ Удар струмом від пантографа' : why === 'fall' ? '💀 Падіння на швидкості' : '🚆 Вас збив поїзд';
+      $('dead').style.display = 'flex';
+      setTimeout(() => { resetTrain(); clearCops(false); cops.regenT = 0; respawn(); $('dead').style.display = 'none'; }, 1800);     // поїзд відновлюється на першій станції
+    },
+  });
+  trainInfo.gangs = TRAIN.hitchPoints.gangways.map((o) => ({ z: o.position.z, y: o.position.y }));   // гармошки між вагонами
+  bindTrain(getTrain(), trainInfo);                                          // лише після initTrain: тоді trainInfo вже реальний
+
+  // пантограф: опустити / підняти, стоячи на даху поруч із ним. Опущений — поїзд знеструмлено й не їде
+  const pBtn = document.createElement('button');
+  pBtn.type = 'button'; pBtn.setAttribute('data-ui', '');
+  pBtn.style.cssText = 'display:none;position:fixed;left:50%;bottom:calc(74px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:55;padding:10px 14px;border-radius:12px;border:2px solid rgba(255,255,255,.6);background:rgba(20,20,20,.65);color:#fff;font:600 13px system-ui,sans-serif;touch-action:none';
+  document.body.appendChild(pBtn);
+  const pv = new THREE.Vector3(); let pObj = null;
+  const pantoNear = () => {
+    pObj = pObj || getTrain()?.getObjectByName('pantograph');
+    if (!pObj || playerState.dead) return false;
+    pObj.getWorldPosition(pv);
+    return Math.abs(playerState.position.y - pv.y) < 1.2 && Math.hypot(playerState.position.x - pv.x, playerState.position.z - pv.z) < 4;
+  };
+  // колізія пантографа: він під напругою — дотик (опущеного теж) вбиває. Перевірка по вершинах моделі пантографа.
+  let pPts = null; const pinv = new THREE.Matrix4(), pq = new THREE.Vector3(), pws = new THREE.Vector3(), pbox = new THREE.Box3(), pbl = new THREE.Vector3(), pwq = new THREE.Quaternion();
+  function pantoPoints() {
+    if (pPts) return pPts;
+    pObj = pObj || getTrain()?.getObjectByName('pantograph'); if (!pObj) return null;
+    pObj.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(pObj.matrixWorld).invert(), m = new THREE.Matrix4(), v = new THREE.Vector3(), out = [];
+    pObj.traverse((o) => {
+      if (!o.isMesh) return;
+      const pos = o.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / 12000));
+      m.multiplyMatrices(inv, o.matrixWorld);
+      for (let i = 0; i < pos.count; i += step) { v.fromBufferAttribute(pos, i).applyMatrix4(m); out.push(v.x, v.y, v.z); }
+    });
+    return (pPts = new Float32Array(out));
+  }
+  function pantoHit() {
+    if (playerState.dead) return false;
+    const pts = pantoPoints(); if (!pts || !pts.length) return false;
+    pObj.updateMatrixWorld(true);
+    const P = playerState.position, h = playerState.prone ? 0.5 : 1.8, ys = [P.y + 0.15, P.y + h * 0.5, P.y + h - 0.1];
+    pbox.setFromObject(pObj).expandByScalar(0.6);
+    if (!ys.some((y) => pbox.containsPoint(pbl.set(P.x, y, P.z)))) return false;
+    pinv.copy(pObj.matrixWorld).invert(); pObj.matrixWorld.decompose(pq, pwq, pws);
+    const R = 0.4 * 0.4;
+    for (const y of ys) {
+      pq.set(P.x, y, P.z).applyMatrix4(pinv);
+      for (let i = 0; i < pts.length; i += 3) {
+        const dx = (pts[i] - pq.x) * pws.x, dy = (pts[i + 1] - pq.y) * pws.y, dz = (pts[i + 2] - pq.z) * pws.z;
+        if (dx * dx + dy * dy + dz * dz < R) return true;
+      }
+    }
+    return false;
+  }
+  const doPanto = () => { if (pantoNear()) togglePantograph(); };
+  pBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); doPanto(); });
+  addEventListener('keydown', (e) => { if (e.code === 'KeyP' && !e.repeat) doPanto(); });
+
+  $('msg').remove();
+  $('hint').textContent = matchMedia('(pointer: coarse)').matches
+    ? 'Вийди з вокзалу сходинками праворуч на перон. Біля вагона: «🖐 РЕЖИМ РУК» — два джойстики-руки. Рука чіпляється сама. Стік вгору — лізеш вгору, вбік — вбік; біля краю даху тисни вгору, щоб вилізти. Відпустив палець — відпустив хват. Падіння з поїзда на швидкості — смерть. На даху поїзда, що їде, вітер валить тебе — повзи; кнопка «Лягти». «🪢» — мотузка з даху. «🔗» біля носа поїзда чи гармошки між вагонами — зачепитись; там же «Лягти на спину» (ніс) / «Сісти» (гармошка). Не лізь на поїзд — ТБ зніме й оштрафує на 1000 ₴.'
+    : 'Вийди з вокзалу на перон: іди на схід, там сходинки. Клік — миша, WASD, Shift, Space. Біля вагона: C — лягти / встати. P — пантограф (на даху біля нього). R — руки (стрілки / IJKL або ЛКМ / ПКМ тримають руки, відпустив — зірвався). G — мотузка, F — зачепитись. H — чіплятись за ніс (спереду) чи гармошку між вагонами, C там — лягти на спину / сісти. Не лізь на поїзд — ТБ зніме й оштрафує на 1000 ₴.';
+  setTimeout(() => $('hint').remove(), 14000);
+
+  const clock = new THREE.Clock();
+  renderer.setAnimationLoop(() => {
+    const dt = clock.getDelta();                  // один виклик на кадр, dt — обом модулям
+    updateTrain(dt); updatePlayer(dt); updateCops(dt); updateRegen(dt); updateHorn(dt); SND.update(dt); updatePhone(dt);
+    const near = pantoNear(); pBtn.style.display = near ? 'block' : 'none';
+    if (near) pBtn.textContent = trainState.pantographUp ? '⚡ ОПУСТИТИ ПАНТОГРАФ [P]' : '⚡ ПІДНЯТИ ПАНТОГРАФ [P]';
+
+    const P = playerState.position;
+    if (!playerState.dead && Math.abs(P.x) < 0.55 && P.y + (playerState.prone ? 0.5 : 1.8) > wireY - 0.03 && P.y < wireY + 0.05) killPlayer('wire');
+    if (!playerState.dead && pantoHit()) killPlayer('panto');
+
+    ground.position.set(P.x, 0, P.z); gtex.offset.set(P.x / TILE, -P.z / TILE);
+    const c = Math.round(P.z / 0.65) * 0.65;
+    if (c !== sleeperC) {
+      sleeperC = c;
+      for (let i = 0; i < SLP; i++) { dummy.position.set(0, 0.05, c + (i - SLP / 2) * 0.65); dummy.updateMatrix(); sleepers.setMatrixAt(i, dummy.matrix); }
+      sleepers.instanceMatrix.needsUpdate = true;
+    }
+    $('hud').textContent = `штрафи ${cops.fines} ₴` + (trainState.pantographUp ? '' : ' · ⚠ пантограф опущено, поїзд без живлення') +
+      (trainState.holdLeft > 0 ? ` · 🛑 ${OFFICER.name} тримають поїзд ${Math.ceil(trainState.holdLeft)} с` : '') + ' · 📱 T — телефон';
+    renderer.render(scene, camera);
+  });
+}
+start().catch((e) => {
+  console.error(e);
+  $('msg').style.pointerEvents = 'auto';
+  $('msg').innerHTML = 'Помилка: ' + (e?.message || e) +
+    '<br><small>Найчастіше — CORS у R2 або неправильна адреса. Щоб змінити адресу: <a href="#" id="reset" style="color:#9cf">скинути</a></small>';
+  $('reset').onclick = (ev) => { ev.preventDefault(); localStorage.removeItem('sapsanModelUrl'); location.search = ''; };
+});
+
+addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
+</script>
+</body>
+</html>
